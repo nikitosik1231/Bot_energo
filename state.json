@@ -309,7 +309,7 @@
     -1004496706158,
     5919862548
   ],
-  "telegram_update_offset": 147031973,
+  "telegram_update_offset": 147031974,
   "articles": [
     {
       "url": "https://crimea-energy.ru/about/news/13791-78-79",
@@ -2615,5 +2615,9 @@
     "49002",
     "49001"
   ],
-  "vk_initialized": true
+  "vk_initialized": true,
+  "user_profiles": {},
+  "channel_profiles": {},
+  "channel_id": "",
+  "channel_admin_id": ""
 }
