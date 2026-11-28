@@ -309,7 +309,7 @@
     -1004496706158,
     5919862548
   ],
-  "telegram_update_offset": 147031977,
+  "telegram_update_offset": 147031978,
   "articles": [
     {
       "url": "https://crimea-energy.ru/about/news/13791-78-79",
@@ -2624,7 +2624,9 @@
   },
   "channel_profiles": {
     "-1004496706158": {
-      "areas": [],
+      "areas": [
+        "Симферопольский район"
+      ],
       "streets": []
     }
   },
