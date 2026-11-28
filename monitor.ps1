@@ -1740,94 +1740,6 @@ function Receive-Subscribers {
     }
 }
 
-function Receive-Subscribers {
-    param(
-        $Config,
-        $State
-    )
-
-    try {
-        $Response = Invoke-Telegram `
-            -Method 'getUpdates' `
-            -Payload @{
-                offset = [long]$State.telegram_update_offset
-                timeout = 0
-                allowed_updates = @(
-                    'message',
-                    'channel_post',
-                    'my_chat_member'
-                )
-            } `
-            -Config $Config
-
-        foreach ($Update in @($Response.result)) {
-            $State.telegram_update_offset = [long]$Update.update_id + 1
-
-            if ($Update.message) {
-                $ChatId = [long]$Update.message.chat.id
-                $Text = [string]$Update.message.text
-
-                if ($Text -match '^/start(?:\s|$)') {
-                    if ($State.subscribers -notcontains $ChatId) {
-                        $State.subscribers += $ChatId
-                    }
-
-                    Invoke-Telegram `
-                        -Method 'sendMessage' `
-                        -Payload @{
-                            chat_id = $ChatId
-                            text = 'Готово. Буду присылать новости Крымэнерго: отключения, предупреждения и другие публикации. Если новость изменится, отвечу на неё с описанием правок. Отписаться: /stop'
-                        } `
-                        -Config $Config |
-                        Out-Null
-                }
-
-                if ($Text -match '^/stop(?:\s|$)') {
-                    $State.subscribers = @(
-                        $State.subscribers |
-                        Where-Object { $_ -ne $ChatId }
-                    )
-
-                    Invoke-Telegram `
-                        -Method 'sendMessage' `
-                        -Payload @{
-                            chat_id = $ChatId
-                            text = 'Уведомления отключены. Вернуть: /start'
-                        } `
-                        -Config $Config |
-                        Out-Null
-                }
-            }
-
-            if ($Update.channel_post) {
-                $ChatId = [long]$Update.channel_post.chat.id
-
-                if ($State.subscribers -notcontains $ChatId) {
-                    $State.subscribers += $ChatId
-                }
-            }
-
-            if ($Update.my_chat_member) {
-                $Member = $Update.my_chat_member
-
-                if (
-                    $Member.chat.type -in @('channel', 'group', 'supergroup') -and
-                    $Member.new_chat_member.status -in @('member', 'administrator')
-                ) {
-                    $ChatId = [long]$Member.chat.id
-
-                    if ($State.subscribers -notcontains $ChatId) {
-                        $State.subscribers += $ChatId
-                    }
-                }
-            }
-        }
-    }
-    catch {
-        Write-Warning ('Telegram getUpdates error: {0}' -f $_.Exception.Message)
-    }
-}
-
 # Разбивка слишком длинной строки
 function Split-LongLine {
     param(
@@ -2693,8 +2605,15 @@ Write-Host ('Reading news: {0}' -f $NewsUrl)
 $NewsHtml = Get-PageWithRetry -Url $NewsUrl
 
 if (-not $NewsHtml) {
-    Write-Warning 'Страница новостей недоступна. Попробуем при следующем запуске.'
+    Write-Warning 'Страница новостей недоступна. Пропускаем сайт и продолжаем проверку VK.'
+
+    Write-Host ''
+    Write-Host 'VK MONITOR (сайт недоступен)'
+    try { Invoke-VkMonitor -Config $Config -State $State }
+    catch { Write-Warning ('VK monitor error: {0}' -f $_.Exception.Message) }
+
     Save-JsonFile -Object $State -Path $StatePath
+    Write-Host 'RUN COMPLETE (сайт недоступен, VK проверен).'
     exit 0
 }
 
@@ -2703,8 +2622,15 @@ $Links = @(Get-ArticleLinks -Html $NewsHtml -BaseUri $NewsUri)
 Write-Host ('Article links found: {0}' -f $Links.Count)
 
 if ($Links.Count -eq 0) {
-    Write-Warning ('На странице {0} не найдено ссылок на статьи.' -f $NewsUrl)
+    Write-Warning ('На странице {0} не найдено ссылок на статьи. Пропускаем сайт и продолжаем проверку VK.' -f $NewsUrl)
+
+    Write-Host ''
+    Write-Host 'VK MONITOR (ссылки сайта не найдены)'
+    try { Invoke-VkMonitor -Config $Config -State $State }
+    catch { Write-Warning ('VK monitor error: {0}' -f $_.Exception.Message) }
+
     Save-JsonFile -Object $State -Path $StatePath
+    Write-Host 'RUN COMPLETE (ссылки сайта не найдены, VK проверен).'
     exit 0
 }
 
