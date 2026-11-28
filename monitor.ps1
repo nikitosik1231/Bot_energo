@@ -153,6 +153,19 @@ function Ensure-StateProperties {
         $State | Add-Member -NotePropertyName vk_initialized -NotePropertyValue $false
     }
 
+    if ($null -eq $State.user_profiles) {
+        $State | Add-Member -NotePropertyName user_profiles -NotePropertyValue ([pscustomobject]@{})
+    }
+    if ($null -eq $State.channel_profiles) {
+        $State | Add-Member -NotePropertyName channel_profiles -NotePropertyValue ([pscustomobject]@{})
+    }
+    if ($null -eq $State.channel_id) {
+        $State | Add-Member -NotePropertyName channel_id -NotePropertyValue ''
+    }
+    if ($null -eq $State.channel_admin_id) {
+        $State | Add-Member -NotePropertyName channel_admin_id -NotePropertyValue ''
+    }
+
     return $State
 }
 
@@ -674,63 +687,97 @@ function Remove-UrlsFromLines {
 # ============================================================
 
 function Get-DateMentions {
-    param(
-        [string]$Text
-    )
+    param([string]$Text)
 
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
+
+    # Сначала исключаем адресные списки: названия улиц "1 Мая", "15 апреля"
+    # не должны превращаться в даты отключения.
+    $Lines = @($Text -split "`r`n|`n|`r")
+    $DateSource = New-Object System.Collections.Generic.List[string]
+    $InAddressBlock = $false
+
+    foreach ($RawLine in $Lines) {
+        $Line = ([string]$RawLine).Trim()
+        if (-not $Line) {
+            $DateSource.Add('')
+            continue
+        }
+
+        $IsAddressHeader = $Line -match '(?i)^\s*(?:улиц[аы]?|ул\.?|переулк[иов]?|пер\.?|проспект[ы]?|пр-т|шосс[е]?|бульвар[ы]?|бул\.?|проезд[ы]?|набережн[а-я]*|тупик[иов]?)\s*:'
+        $IsDateHeader = $Line -match '(?i)^\s*(?:дата|период|когда|будет отключен|отключение состоится|срок отключения|на период)\b'
+        $IsTerritoryHeader = $Line -match '(?i)^\s*(?:(?:городск\p{L}*|муниципальн\p{L}*)\s+округ|район|г\.о\.|г\.|с\.|село|пгт\.?|пос\.?)\s+[\p{L}]'
+        if ($IsDateHeader -or $IsTerritoryHeader) { $InAddressBlock = $false }
+
+        if ($IsAddressHeader) {
+            $InAddressBlock = $true
+            $DateSource.Add('')
+            continue
+        }
+
+        # В адресном блоке пропускаем строки адресов до следующего заголовка/раздела.
+        if ($InAddressBlock) {
+            if ($Line -match '(?i)^\s*(?:дата|период|время|причина|дополнительно|телефон|контакт)\s*:') {
+                $InAddressBlock = $false
+            }
+            else {
+                $DateSource.Add('')
+                continue
+            }
+        }
+
+        # Также исключаем дату-кандидат, если рядом явно указано, что это улица/переулок/дом.
+        $Line = [regex]::Replace($Line, '(?i)(?:ул\.?|улиц[аы]?|пер\.?|переулк[а-я]*|проспект[а-я]*|шосс[е]?|бульвар[а-я]*|дом|д\.)\s*[\p{L}\d.\- ]{0,50}', ' ')
+        $DateSource.Add($Line)
+    }
+
+    $Source = $DateSource -join "`n"
     $Items = @()
-
     $P1 = '(?<![\d.])(?<d>\d{1,2})\s+(?<m>' + $MonthNames + ')(?:\s+(?<y>\d{4}))?(?!\d)'
 
-    foreach ($Match in [regex]::Matches($Text, $P1, 'IgnoreCase')) {
+    foreach ($Match in [regex]::Matches($Source, $P1, 'IgnoreCase')) {
         $Day = [int]$Match.Groups['d'].Value
+        $Month = [array]::IndexOf($MonthList, $Match.Groups['m'].Value.ToLowerInvariant()) + 1
+        if ($Day -lt 1 -or $Month -lt 1) { continue }
 
-        if ($Day -lt 1 -or $Day -gt 31) { continue }
+        $Year = 2000
+        if ($Match.Groups['y'].Success) { $Year = [int]$Match.Groups['y'].Value }
 
+        try { $null = [datetime]::new($Year, $Month, $Day) } catch { continue }
+
+        $Before = $Source.Substring([Math]::Max(0, $Match.Index - 45), [Math]::Min(45, $Match.Index))
+        $AfterStart = $Match.Index + $Match.Length
+        $After = $Source.Substring($AfterStart, [Math]::Min(45, $Source.Length - $AfterStart))
+        $Context = $Before + ' ' + $After
+
+        # Слова, которые обычно сопровождают дату отключения. При отсутствии
+        # контекста дату всё равно сохраняем, если она находится вне адресного блока.
         $Items += [pscustomobject]@{
-            D = $Day
-            M = $Match.Groups['m'].Value.ToLowerInvariant()
-            Y = $Match.Groups['y'].Value
+            D = $Day; M = $MonthList[$Month - 1]; Y = $Match.Groups['y'].Value
+            Score = [int]($Context -match '(?i)отключ|будет произвед|планов|дата|период|состоится|числа|на\s+\d'); Index = $Match.Index
         }
     }
 
-    foreach ($Match in [regex]::Matches($Text, '(?<![\d.])(?<d>\d{1,2})\.(?<mo>\d{2})\.(?<y>\d{4})(?!\d)')) {
+    foreach ($Match in [regex]::Matches($Source, '(?<![\d.])(?<d>\d{1,2})\.(?<mo>\d{2})\.(?<y>\d{4})(?!\d)')) {
         $Day = [int]$Match.Groups['d'].Value
         $Mon = [int]$Match.Groups['mo'].Value
-
-        if ($Day -lt 1 -or $Day -gt 31) { continue }
-        if ($Mon -lt 1 -or $Mon -gt 12) { continue }
-
-        $Items += [pscustomobject]@{
-            D = $Day
-            M = $MonthList[$Mon - 1]
-            Y = $Match.Groups['y'].Value
-        }
+        try { $null = [datetime]::new([int]$Match.Groups['y'].Value, $Mon, $Day) } catch { continue }
+        $Items += [pscustomobject]@{ D = $Day; M = $MonthList[$Mon - 1]; Y = $Match.Groups['y'].Value; Score = 1; Index = $Match.Index }
     }
 
-    # Если год указан у всех дат один и тот же - дописываем его датам без года
-    $Years = @($Items | Where-Object { $_.Y } | ForEach-Object { $_.Y } | Select-Object -Unique)
+    if ($Items.Count -eq 0) { return @() }
 
+    # Сначала даты с контекстом отключения; сохраняем порядок появления.
+    $Best = @($Items | Sort-Object -Property @{Expression='Score';Descending=$true}, @{Expression='Index';Descending=$false})
+    $Years = @($Best | Where-Object { $_.Y } | ForEach-Object { $_.Y } | Select-Object -Unique)
     $Out = @()
-
-    foreach ($Item in $Items) {
+    foreach ($Item in $Best) {
         $Y = $Item.Y
-
-        if ((-not $Y) -and ($Years.Count -eq 1)) {
-            $Y = $Years[0]
-        }
-
-        $Text2 = '{0} {1}' -f $Item.D, $Item.M
-
-        if ($Y) {
-            $Text2 += ' ' + $Y
-        }
-
-        if ($Out -notcontains $Text2) {
-            $Out += $Text2
-        }
+        if (-not $Y -and $Years.Count -eq 1) { $Y = $Years[0] }
+        $Value = '{0} {1}' -f $Item.D, $Item.M
+        if ($Y) { $Value += ' ' + $Y }
+        if ($Out -notcontains $Value) { $Out += $Value }
     }
-
     return @($Out | Select-Object -First 3)
 }
 
@@ -1456,6 +1503,243 @@ function Invoke-Telegram {
     }
 }
 
+function Get-ProfileMatch {
+    param($Article, $Profile)
+
+    $Result = [pscustomobject]@{ Match = $false; Addresses = @() }
+    if ($null -eq $Profile) { return $Result }
+
+    $Source = ([string]$Article.Title + "`n" + (@($Article.Lines) -join "`n"))
+    $NormSource = Get-NormalizedKey -Text $Source
+    $Matched = @()
+
+    foreach ($Area in @($Profile.areas)) {
+        $A = [string]$Area
+        $Key = Get-NormalizedKey -Text $A
+        if ($Key.Length -ge 3 -and $NormSource.Contains($Key)) {
+            $Matched += $A
+        }
+    }
+
+    # Улицы проверяем только в строках адресных списков и только при наличии
+    # выбранного населённого пункта в тексте публикации.
+    $AddressLines = @()
+    $InAddress = $false
+    foreach ($Raw in @($Article.Lines)) {
+        $Line = [string]$Raw
+        if ($Line -match '(?i)^\s*(?:улиц[аы]?|ул\.?|переулк[иов]?|пер\.?|проспект[ы]?|пр-т|шосс[е]?|бульвар[ы]?|проезд[ы]?|набережн[а-я]*)\s*:') {
+            $InAddress = $true
+            $AddressLines += $Line
+            continue
+        }
+        if ($Line -match '(?i)^\s*(?:дата|период|время|причина|дополнительно|телефон|контакт)\s*:') {
+            $InAddress = $false
+        }
+        if ($InAddress) { $AddressLines += $Line }
+    }
+    $AddressSource = $AddressLines -join "`n"
+    $AddressKey = Get-NormalizedKey -Text $AddressSource
+
+    foreach ($Street in @($Profile.streets)) {
+        $Settlement = [string]$Street.settlement
+        $StreetName = [string]$Street.name
+        $SettlementKey = Get-NormalizedKey -Text $Settlement
+        if ($SettlementKey.Length -lt 3 -or $StreetName.Length -lt 2) { continue }
+        $SettlementPattern = '(?i)(?<![\p{L}\p{Nd}])' + [regex]::Escape($Settlement) + '(?![\p{L}\p{Nd}])'
+        $StreetPattern = '(?i)(?<![\p{L}\p{Nd}])' + [regex]::Escape($StreetName) + '(?![\p{L}\p{Nd}])'
+        if ([regex]::IsMatch($Source, $SettlementPattern) -and [regex]::IsMatch($AddressSource, $StreetPattern)) {
+            $Matched += ('{0}, ул. {1}' -f $Settlement, $StreetName)
+        }
+    }
+
+    $Result.Addresses = @($Matched | Select-Object -Unique)
+    $Result.Match = ($Result.Addresses.Count -gt 0)
+    return $Result
+}
+
+function Get-ProfileForChat {
+    param($State, [long]$ChatId)
+    $Key = [string]$ChatId
+    if ($null -eq $State.user_profiles.PSObject.Properties[$Key]) { return $null }
+    return $State.user_profiles.$Key
+}
+
+function Set-ProfileValue {
+    param($Profiles, [string]$Key, $Value)
+    if ($null -eq $Profiles.PSObject.Properties[$Key]) {
+        $Profiles | Add-Member -NotePropertyName $Key -NotePropertyValue $Value
+    } else {
+        $Profiles.$Key = $Value
+    }
+}
+
+function Send-HelpMessage {
+    param([long]$ChatId, $Config)
+    $Help = @'
+Команды личных настроек:
+/start — включить личный профиль
+/profile — показать настройки
+/addarea Симферопольский район — добавить территорию
+/delarea Симферопольский район — удалить территорию
+/addstreet Симферополь|Киевская — добавить улицу
+/delstreet Симферополь|Киевская — удалить улицу
+
+Настройки канала (сначала привязать канал):
+/setchannel -1001234567890
+/channelprofile
+/channeladdarea Мирное
+/channeldelarea Мирное
+/channeladdstreet Мирное|Центральная
+/channeldelstreet Мирное|Центральная
+
+Район или населённый пункт включает все адреса на этой территории.
+Улица выбирается вместе с населённым пунктом.
+'@
+    Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text=$Help} -Config $Config | Out-Null
+}
+
+function Receive-Subscribers {
+    param($Config, $State)
+
+    try {
+        $Response = Invoke-Telegram -Method 'getUpdates' -Payload @{
+            offset = [long]$State.telegram_update_offset
+            timeout = 0
+            allowed_updates = @('message','my_chat_member')
+        } -Config $Config
+
+        foreach ($Update in @($Response.result)) {
+            $State.telegram_update_offset = [long]$Update.update_id + 1
+            if (-not $Update.message) { continue }
+
+            $Message = $Update.message
+            $ChatId = [long]$Message.chat.id
+            $UserId = [long]$Message.from.id
+            $Text = ([string]$Message.text).Trim()
+            if ($Message.chat.type -ne 'private' -or [string]::IsNullOrWhiteSpace($Text)) { continue }
+
+            $Key = [string]$ChatId
+            $Profile = Get-ProfileForChat -State $State -ChatId $ChatId
+            if ($null -eq $Profile) {
+                $Profile = [pscustomobject]@{ areas=@(); streets=@() }
+                Set-ProfileValue -Profiles $State.user_profiles -Key $Key -Value $Profile
+            }
+
+            if ($Text -match '^/start(?:@\w+)?(?:\s|$)') {
+                if ($State.subscribers -notcontains $ChatId) { $State.subscribers += $ChatId }
+                Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text='Личный профиль создан. По умолчанию ничего не отправляю, пока ты не выберешь территории. Команда /help — список настроек.'} -Config $Config | Out-Null
+                continue
+            }
+            if ($Text -match '^/help(?:@\w+)?$') { Send-HelpMessage -ChatId $ChatId -Config $Config; continue }
+            if ($Text -match '^/stop(?:@\w+)?$') {
+                $State.subscribers = @($State.subscribers | Where-Object { [long]$_ -ne $ChatId })
+                Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text='Личные уведомления отключены.'} -Config $Config | Out-Null
+                continue
+            }
+
+            if ($Text -match '^/profile$') {
+                $Areas = @($Profile.areas) -join ', '
+                $Streets = @($Profile.streets | ForEach-Object { '{0}: {1}' -f $_.settlement,$_.name }) -join "`n"
+                $Out = "Твой профиль:`nТерритории: $Areas`nУлицы:`n$Streets"
+                if (-not $Areas -and -not $Streets) { $Out += "`nПока ничего не выбрано." }
+                Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text=$Out} -Config $Config | Out-Null
+                continue
+            }
+
+            if ($Text -match '^/(addarea|delarea)\s+(.+)$') {
+                $Cmd=$Matches[1]; $Value=$Matches[2].Trim()
+                if ($Cmd -eq 'addarea' -and @($Profile.areas) -notcontains $Value) { $Profile.areas=@(@($Profile.areas)+$Value) }
+                if ($Cmd -eq 'delarea') { $Profile.areas=@($Profile.areas | Where-Object { $_ -ne $Value }) }
+                Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text="Личный профиль обновлён. Территории: $(@($Profile.areas) -join ', ')"} -Config $Config | Out-Null
+                continue
+            }
+            if ($Text -match '^/(addstreet|delstreet)\s+([^|]+)\|(.+)$') {
+                $Cmd=$Matches[1]; $Settlement=$Matches[2].Trim(); $StreetName=$Matches[3].Trim()
+                $Existing=@($Profile.streets | Where-Object { $_.settlement -eq $Settlement -and $_.name -eq $StreetName })
+                if ($Cmd -eq 'addstreet' -and $Existing.Count -eq 0) {
+                    $Profile.streets=@(@($Profile.streets)+@([pscustomobject]@{settlement=$Settlement;name=$StreetName}))
+                }
+                if ($Cmd -eq 'delstreet') {
+                    $Profile.streets=@($Profile.streets | Where-Object { -not ($_.settlement -eq $Settlement -and $_.name -eq $StreetName) })
+                }
+                Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text='Список улиц обновлён.'} -Config $Config | Out-Null
+                continue
+            }
+
+            if ($Text -match '^/setchannel\s+(\S+)$') {
+                $Target=$Matches[1]
+                try {
+                    $ChatInfo=Invoke-Telegram -Method 'getChat' -Payload @{chat_id=$Target} -Config $Config
+                    $ChannelId=[string]$ChatInfo.result.id
+                    $Member=Invoke-Telegram -Method 'getChatMember' -Payload @{chat_id=$ChannelId;user_id=$UserId} -Config $Config
+                    if ($Member.result.status -notin @('administrator','creator')) { throw 'Пользователь не является администратором канала.' }
+                    $State.channel_id=$ChannelId
+                    $State.channel_admin_id=[string]$UserId
+                    if ($null -eq $State.channel_profiles.PSObject.Properties[$ChannelId]) {
+                        Set-ProfileValue -Profiles $State.channel_profiles -Key $ChannelId -Value ([pscustomobject]@{areas=@();streets=@()})
+                    }
+                    Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text="Канал $ChannelId привязан. Настраивай его отдельно командами /channeladdarea и /channeladdstreet."} -Config $Config | Out-Null
+                } catch {
+                    Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text="Не удалось привязать канал: $($_.Exception.Message)"} -Config $Config | Out-Null
+                }
+                continue
+            }
+
+            if ($Text -match '^/channelprofile$') {
+                if ([string]$State.channel_admin_id -ne [string]$UserId) {
+                    Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text='Нет прав администратора для настройки канала.'} -Config $Config | Out-Null
+                    continue
+                }
+                $ChannelId=[string]$State.channel_id
+                if (-not $ChannelId) { $Out='Канал ещё не привязан. Используй /setchannel ID_КАНАЛА.' }
+                else {
+                    $CP=$State.channel_profiles.$ChannelId
+                    $Out="Профиль канала $ChannelId`nТерритории: $(@($CP.areas) -join ', ')`nУлицы: $(@($CP.streets | ForEach-Object { "$($_.settlement): $($_.name)" }) -join ', ')"
+                }
+                Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text=$Out} -Config $Config | Out-Null
+                continue
+            }
+
+            if ($Text -match '^/(channeladdarea|channeldelarea)\s+(.+)$') {
+                if ([string]$State.channel_admin_id -ne [string]$UserId) {
+                    Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text='Нет прав администратора для настройки канала.'} -Config $Config | Out-Null
+                    continue
+                }
+                $ChannelId=[string]$State.channel_id
+                if (-not $ChannelId) { $Out='Сначала привяжи канал: /setchannel ID_КАНАЛА.' }
+                else {
+                    $CP=$State.channel_profiles.$ChannelId; $Cmd=$Matches[1]; $Value=$Matches[2].Trim()
+                    if ($Cmd -eq 'channeladdarea' -and @($CP.areas) -notcontains $Value) { $CP.areas=@(@($CP.areas)+$Value) }
+                    if ($Cmd -eq 'channeldelarea') { $CP.areas=@($CP.areas | Where-Object { $_ -ne $Value }) }
+                    $Out='Настройки территории канала обновлены.'
+                }
+                Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text=$Out} -Config $Config | Out-Null
+                continue
+            }
+            if ($Text -match '^/(channeladdstreet|channeldelstreet)\s+([^|]+)\|(.+)$') {
+                if ([string]$State.channel_admin_id -ne [string]$UserId) {
+                    Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text='Нет прав администратора для настройки канала.'} -Config $Config | Out-Null
+                    continue
+                }
+                $ChannelId=[string]$State.channel_id
+                if (-not $ChannelId) { $Out='Сначала привяжи канал: /setchannel ID_КАНАЛА.' }
+                else {
+                    $CP=$State.channel_profiles.$ChannelId; $Cmd=$Matches[1]; $Settlement=$Matches[2].Trim(); $StreetName=$Matches[3].Trim()
+                    $Existing=@($CP.streets | Where-Object { $_.settlement -eq $Settlement -and $_.name -eq $StreetName })
+                    if ($Cmd -eq 'channeladdstreet' -and $Existing.Count -eq 0) { $CP.streets=@(@($CP.streets)+@([pscustomobject]@{settlement=$Settlement;name=$StreetName})) }
+                    if ($Cmd -eq 'channeldelstreet') { $CP.streets=@($CP.streets | Where-Object { -not ($_.settlement -eq $Settlement -and $_.name -eq $StreetName) }) }
+                    $Out='Список улиц канала обновлён.'
+                }
+                Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text=$Out} -Config $Config | Out-Null
+                continue
+            }
+        }
+    }
+    catch {
+        Write-Warning ('Telegram getUpdates error: {0}' -f $_.Exception.Message)
+    }
+}
+
 function Receive-Subscribers {
     param(
         $Config,
@@ -1763,6 +2047,11 @@ function Format-PostParts {
     # Главное - сразу под заголовком
     $Facts = @()
 
+    if (@($Article.UserAddresses).Count -gt 0) {
+        $AddressText = @($Article.UserAddresses | ForEach-Object { ConvertTo-TgHtml -Text ([string]$_) }) -join ', '
+        $Facts += ('📌 <b>ВАШ АДРЕС:</b> {0}' -f $AddressText)
+    }
+
     if (($Article.Type -in @('outage', 'warning')) -and $Article.Date) {
         $DateLines = @(Format-DateLabel -DateText $Article.Date)
 
@@ -2004,61 +2293,60 @@ function Find-ArticleRecord {
 }
 
 function Send-NewArticle {
-    param(
-        $Article,
-        $Config,
-        $State
-    )
+    param($Article, $Config, $State)
 
-    $Chats = [long[]]@($State.subscribers)
+    $Destinations = @()
 
-    if ($Chats.Count -eq 0) {
-        Write-Warning ('Нет подписчиков Telegram. Не отправлена: {0}' -f $Article.Title)
-        return $false
-    }
-
-    $Parts = @(Format-PostParts -Article $Article)
-    $Buttons = Get-Buttons -Article $Article
-
-    $Sent = Send-Parts `
-        -Parts $Parts `
-        -Buttons $Buttons `
-        -Config $Config `
-        -State $State `
-        -ChatIds $Chats `
-        -ReplyTo @{}
-
-    if ($Sent.Count -eq 0) {
-        return $false
-    }
-
-    $Pairs = @()
-
-    foreach ($Key in $Sent.Keys) {
-        $Pairs += [pscustomobject]@{
-            chat = [long]$Key
-            id = [long]$Sent[$Key]
+    foreach ($ChatValue in @($State.subscribers)) {
+        $ChatId = [long]$ChatValue
+        $Profile = Get-ProfileForChat -State $State -ChatId $ChatId
+        if ($null -eq $Profile) { continue }
+        $Check = Get-ProfileMatch -Article $Article -Profile $Profile
+        if ($Check.Match) {
+            $Destinations += [pscustomobject]@{ chat=$ChatId; addresses=@($Check.Addresses) }
         }
     }
 
-    $Record = [pscustomobject]@{
-        url = $Article.Url
-        title = $Article.Title
-        type = $Article.Type
-        date = $Article.Date
-        time = $Article.Time
-        place = $Article.Place
-        hash = $Article.Hash
-        lines = @($Article.Lines)
-        first_seen = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        updates = 0
-        sent = @($Pairs)
+    $ChannelId = [string]$State.channel_id
+    if ($ChannelId) {
+        $ChannelProfile = $State.channel_profiles.$ChannelId
+        if ($null -ne $ChannelProfile) {
+            $Check = Get-ProfileMatch -Article $Article -Profile $ChannelProfile
+            if ($Check.Match) {
+                $Destinations += [pscustomobject]@{ chat=[long]$ChannelId; addresses=@($Check.Addresses) }
+            }
+        }
     }
 
-    $State.articles = @(
-        @(@($State.articles) + @($Record)) |
-        Select-Object -Last $MaxTrackedArticles
-    )
+    if ($Destinations.Count -eq 0) {
+        Write-Host ('Фильтры: публикация не подходит ни одному профилю — {0}' -f $Article.Title)
+        return $true
+    }
+
+    $Pairs = @()
+    $Buttons = Get-Buttons -Article $Article
+    foreach ($Destination in $Destinations) {
+        $TargetArticle = [pscustomobject]@{}
+        foreach ($Property in $Article.PSObject.Properties) {
+            $TargetArticle | Add-Member -NotePropertyName $Property.Name -NotePropertyValue $Property.Value
+        }
+        $TargetArticle | Add-Member -NotePropertyName UserAddresses -NotePropertyValue @($Destination.addresses)
+
+        $Parts = @(Format-PostParts -Article $TargetArticle)
+        $Sent = Send-Parts -Parts $Parts -Buttons $Buttons -Config $Config -State $State -ChatIds @([long]$Destination.chat) -ReplyTo @{}
+        if ($Sent.ContainsKey([string]$Destination.chat)) {
+            $Pairs += [pscustomobject]@{ chat=[long]$Destination.chat; id=[long]$Sent[[string]$Destination.chat] }
+        }
+    }
+
+    if ($Pairs.Count -gt 0) {
+        $Record = [pscustomobject]@{
+            url=$Article.Url; title=$Article.Title; type=$Article.Type; date=$Article.Date
+            time=$Article.Time; place=$Article.Place; hash=$Article.Hash; lines=@($Article.Lines)
+            first_seen=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); updates=0; sent=@($Pairs)
+        }
+        $State.articles = @(@(@($State.articles) + @($Record)) | Select-Object -Last $MaxTrackedArticles)
+    }
 
     return $true
 }
@@ -2072,16 +2360,14 @@ function Send-ChangeNotice {
         $State
     )
 
-    $Chats = [long[]]@($State.subscribers)
+    $PairsSent = @($Record.sent)
+    $Chats = [long[]]@($PairsSent | ForEach-Object { [long]$_.chat } | Select-Object -Unique)
 
-    if ($Chats.Count -eq 0) {
-        return
-    }
+    if ($Chats.Count -eq 0) { return }
 
-    # Отвечаем на прежнюю публикацию в каждом чате
+    # Отвечаем только тем получателям, которым была отправлена исходная публикация.
     $ReplyTo = @{}
-
-    foreach ($Pair in @($Record.sent)) {
+    foreach ($Pair in $PairsSent) {
         $ReplyTo[[string][long]$Pair.chat] = [long]$Pair.id
     }
 
@@ -2320,14 +2606,21 @@ function Invoke-VkMonitor {
         Write-Host ('VK candidate #{0}: {1} [{2}]' -f $Id, $Article.Title, $Article.Type)
 
         if (@($Article.Lines).Count -gt 0 -and $Article.Type -in $SendTypes) {
-            if (Send-NewArticle -Article $Article -Config $Config -State $State) {
-                Write-Host ('VK: SENT #{0}' -f $Id)
+            try {
+                $Handled = Send-NewArticle -Article $Article -Config $Config -State $State
+                if ($Handled) {
+                    Write-Host ('VK: обработано #{0}' -f $Id)
+                    [void]$KnownIds.Add($Id)
+                }
+            }
+            catch {
+                Write-Warning ('VK: ошибка обработки #{0}; повторим в следующем запуске: {1}' -f $Id, $_.Exception.Message)
             }
         }
         else {
             Write-Host ('VK: NOT SENT #{0} (пустой текст или тип отключён)' -f $Id)
+            [void]$KnownIds.Add($Id)
         }
-        [void]$KnownIds.Add($Id)
     }
 
     # Храним только ограниченную историю ID. В state.json не сохраняем HTML.
@@ -2373,6 +2666,10 @@ $State = Read-JsonFile `
             subscribers = @()
             telegram_update_offset = 0
             articles = @()
+            user_profiles = [pscustomobject]@{}
+            channel_profiles = [pscustomobject]@{}
+            channel_id = ''
+            channel_admin_id = ''
         }
     )
 
@@ -2436,35 +2733,9 @@ function Save-AllState {
 if (-not [bool]$State.initialized) {
 
     Write-Host ''
-    Write-Host 'FIRST RUN: ищем 3 последние подходящие публикации.'
+    Write-Host 'FIRST RUN: чистая инициализация. Старые публикации не рассылаются.'
 
-    $Selected = @()
-
-    foreach ($Link in ($Links | Select-Object -First 8)) {
-        if ($Selected.Count -ge 3) { break }
-
-        $Article = Get-Article -Url $Link.Url -FallbackTitle $Link.Title
-
-        if (-not $Article) { continue }
-
-        Write-Host ('Candidate: {0} [{1}]' -f $Article.Title, $Article.Type)
-
-        if ($Article.Type -in $SendTypes) {
-            $Selected += $Article
-        }
-    }
-
-    # Было: новая -> старая. Отправляем: старая -> новая.
-    [array]::Reverse($Selected)
-
-    foreach ($Article in $Selected) {
-        if (Send-NewArticle -Article $Article -Config $Config -State $State) {
-            [void]$SentSet.Add($Article.Url)
-            Write-Host ('Telegram: SENT - {0}' -f $Article.Title)
-        }
-    }
-
-    # Всё, что было на сайте до первого запуска, считаем просмотренным
+    # Всё, что уже есть на сайте, считаем просмотренным.
     foreach ($Link in $Links) {
         [void]$KnownSet.Add($Link.Url)
     }
@@ -2474,7 +2745,8 @@ if (-not [bool]$State.initialized) {
     # VK имеет собственную инициализацию: первый запуск читает не более 10 последних постов.
     Write-Host ''
     Write-Host 'VK MONITOR'
-    Invoke-VkMonitor -Config $Config -State $State
+    try { Invoke-VkMonitor -Config $Config -State $State }
+    catch { Write-Warning ('VK monitor error; сайт продолжит работу: {0}' -f $_.Exception.Message) }
 
     Save-AllState
 
@@ -2607,7 +2879,8 @@ foreach ($Record in $Watch) {
 
 Write-Host ''
 Write-Host 'VK MONITOR'
-Invoke-VkMonitor -Config $Config -State $State
+try { Invoke-VkMonitor -Config $Config -State $State }
+catch { Write-Warning ('VK monitor error; состояние сайта сохранено: {0}' -f $_.Exception.Message) }
 
 Save-AllState
 
