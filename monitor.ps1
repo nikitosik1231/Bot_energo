@@ -27,6 +27,14 @@ $DefaultNewsUrl = 'https://crimea-energy.ru/about/news'
 # Чтобы не получать обычные новости, удалите слово 'news' из списка.
 $SendTypes = @('outage', 'warning', 'news')
 
+# Личные фильтры (профили в Telegram).
+# По умолчанию как раньше: публикацию получает только тот, у кого совпала его территория или улица.
+$AlwaysSendWarnings = $false            # $true - предупреждения (погода и т.п.) получают ВСЕ подписчики
+$SendEverythingWithoutProfile = $false  # $true - подписчики с пустым профилем получают все публикации
+
+# VK: сколько запусков подряд VK может не читаться, прежде чем бот напишет администратору
+$VkAlertAfterFailures = 12
+
 # Запросы к сайту
 $RequestTimeoutSeconds = 20
 $RequestAttempts = 3
@@ -69,7 +77,8 @@ $OutageBodyPatterns = @(
     'отключен', 'обесточ', 'плановы\p{L}*\s+(?:работ|ремонт)',
     'график', 'ремонт', 'неотложн\p{L}*\s+работ',
     'отсутствует\s+(?:электро|энерго)снабжен',
-    'перерыв\p{L}*\s+в\s+(?:электро|энерго)снабжен'
+    'перерыв\p{L}*\s+в\s+(?:электро|энерго)снабжен',
+    'подач\p{L}*\s+электро', 'введ[её]нн\p{L}*\s+ограничени', 'улиц\p{L}*\s*:'
 )
 $WarningBodyPatterns = @(
     'порыв', 'ветр', 'шторм', 'ураган', 'гололед', 'гололёд', 'снегопад', 'ливн',
@@ -82,6 +91,16 @@ $NoiseLineRx = '^(?i)(?:поделиться|просмотр\p{L}*:?\s*\d*|чи
 
 # После чисел это НЕ время (ветер, проценты, даты и т.п.)
 $NotTimeTailRx = '^\s*(?:м/с|км|%|°|мм|см|м\b|градус|метр|процент|тыс|млн|руб|₽|раз|дн\p{L}*|сут\p{L}*|мин\p{L}*|недел\p{L}*|человек|лет\b|год|числа|число|(?:' + $MonthNames + '))'
+
+# Типы улиц: нужны, чтобы "ул. 15 Апреля" не принималась за дату
+$StreetTypeRx = '(?:ул|улиц[аыуе]?|пер|переул\p{L}*|просп|проспект\p{L}*|пр-т|пр-кт|бул|бульвар\p{L}*|пл|площад\p{L}*|проезд\p{L}*|наб|набережн\p{L}*|шоссе|тупик\p{L}*|аллея|аллеи|линия|квартал|кв-л|мкр|микрорайон\p{L}*)'
+
+# Начало списка улиц: "Улицы: ..." и конец такого списка
+$AddressHeaderRx = '(?i)^\s*(?:улиц[аы]?|ул\.?|переулк[иов]?|пер\.?|проспект[ы]?|пр-т|шосс[е]?|бульвар[ы]?|бул\.?|проезд[ы]?|набережн\p{L}*|тупик\p{L}*|адрес\p{L}*)\s*:'
+$AddressBlockEndRx = '(?i)^\s*(?:дата|период|время|причина|дополнительно|телефон|контакт)\s*:|^\s*(?:(?:городск\p{L}*|муниципальн\p{L}*)\s+округ|район\p{L}*|г\.о\.|г\.|с\.|село|пгт\.?|пос\.?|город)\s+\p{L}'
+
+# Слова, которые сами по себе ничего не говорят о территории
+$AreaStopWords = @('район', 'района', 'районе', 'округ', 'округа', 'городской', 'городского', 'муниципальный', 'муниципального', 'город', 'города', 'село', 'села', 'пгт', 'пос', 'посёлок', 'поселок', 'г', 'с')
 
 # ============================================================
 # JSON / СОСТОЯНИЕ
@@ -153,15 +172,28 @@ function Ensure-StateProperties {
         $State | Add-Member -NotePropertyName vk_initialized -NotePropertyValue $false
     }
 
+    # Сколько запусков подряд VK не читался и было ли уже предупреждение администратору
+    if ($null -eq $State.vk_fail_count) {
+        $State | Add-Member -NotePropertyName vk_fail_count -NotePropertyValue 0
+    }
+
+    if ($null -eq $State.vk_alert_sent) {
+        $State | Add-Member -NotePropertyName vk_alert_sent -NotePropertyValue $false
+    }
+
+    # Личные профили (территории и улицы)
     if ($null -eq $State.user_profiles) {
         $State | Add-Member -NotePropertyName user_profiles -NotePropertyValue ([pscustomobject]@{})
     }
+
     if ($null -eq $State.channel_profiles) {
         $State | Add-Member -NotePropertyName channel_profiles -NotePropertyValue ([pscustomobject]@{})
     }
+
     if ($null -eq $State.channel_id) {
         $State | Add-Member -NotePropertyName channel_id -NotePropertyValue ''
     }
+
     if ($null -eq $State.channel_admin_id) {
         $State | Add-Member -NotePropertyName channel_admin_id -NotePropertyValue ''
     }
@@ -450,6 +482,23 @@ function Get-ArticleLinks {
 # ЗАГОЛОВОК
 # ============================================================
 
+# "ДЖАНКОЙ" -> "Джанкой", "Г. ДЖАНКОЙ" -> "Г. Джанкой" (только если всё написано заглавными)
+function ConvertTo-NameCase {
+    param(
+        [string]$Text
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return $Text
+    }
+
+    if ($Text -cmatch '^[^\p{Ll}]*\p{Lu}[^\p{Ll}]*$') {
+        return [System.Globalization.CultureInfo]::InvariantCulture.TextInfo.ToTitleCase($Text.ToLowerInvariant())
+    }
+
+    return $Text
+}
+
 function Clean-Title {
     param(
         [string]$Title
@@ -461,6 +510,17 @@ function Clean-Title {
 
     $T = [System.Net.WebUtility]::HtmlDecode($Title)
     $T = ($T -replace '\s+', ' ').Trim()
+
+    # Заголовок целиком ЗАГЛАВНЫМИ приводим к обычному виду
+    if (($T.Length -ge 4) -and ($T -cmatch '^[^\p{Ll}]*\p{Lu}[^\p{Ll}]*$')) {
+        if (@($T -split ' ').Count -le 4) {
+            $T = ConvertTo-NameCase -Text $T
+        }
+        else {
+            $Lower = $T.ToLowerInvariant()
+            $T = $Lower.Substring(0, 1).ToUpperInvariant() + $Lower.Substring(1)
+        }
+    }
 
     # Убираем хвост с названием сайта: "... | Крымэнерго", "... - Новости"
     $T = $T -replace '\s*[|\-–—]\s*(?:ГУП\s+РК\s*)?[«"]?Крымэнерго[»"]?\s*$', ''
@@ -686,98 +746,148 @@ function Remove-UrlsFromLines {
 # ДАТЫ И ВРЕМЯ
 # ============================================================
 
+# Похоже ли "15 апреля" на название улицы (а не на дату)?
+# Улицы вида "15 Апреля", "1 Мая", "8 Марта" очень часто встречаются в адресах отключений.
+# Смотрим не на сами слова, а на то, что рядом с ними.
+function Test-StreetLikeDate {
+    param(
+        [string]$Line,
+        $Match,
+        [bool]$InAddressBlock
+    )
+
+    $Before = $Line.Substring(0, $Match.Index)
+    $After = $Line.Substring($Match.Index + $Match.Length)
+    $MonthWord = $Match.Groups['m'].Value
+    $HasYear = $Match.Groups['y'].Success
+
+    # 1. Прямо перед числом стоит тип улицы: "ул. 15 Апреля", "пер. им. 1 Мая"
+    if ($Before -match ('(?i)(?<![\p{L}\p{Nd}])' + $StreetTypeRx + '\.?\s*(?:им(?:ени|\.)?\s*)?$')) {
+        return $true
+    }
+
+    # 2. Сразу после даты идёт тип улицы: "15 Апреля ул."
+    if ($After -match ('(?i)^\s*[,.]?\s*' + $StreetTypeRx + '(?![\p{L}])')) {
+        return $true
+    }
+
+    # 3. Месяц с большой буквы и без года: у улиц он пишется с заглавной ("1 Мая"),
+    #    в обычных датах - со строчной ("1 мая 2026")
+    if ((-not $HasYear) -and ($MonthWord.Length -gt 0) -and [char]::IsUpper($MonthWord[0])) {
+        return $true
+    }
+
+    # Слова, которые говорят, что в строке речь именно о дате отключения
+    $HasDateWords = $Line -match '(?i)дата|период|будет|состоится|отключен|планов|числа|года|(?<![\p{L}])с\s+\d|(?<![\p{L}])до\s+\d'
+
+    # 4. Внутри списка улиц ("Улицы: ...") дата без года и без слов про отключение - это улица
+    if ($InAddressBlock -and (-not $HasYear) -and (-not $HasDateWords)) {
+        return $true
+    }
+
+    # 5. Раньше в строке уже были названия улиц, слов про дату нет - это продолжение списка улиц
+    if (
+        (-not $HasYear) -and
+        (-not $HasDateWords) -and
+        ($Before -match ('(?i)(?<![\p{L}\p{Nd}])' + $StreetTypeRx + '\.?\s'))
+    ) {
+        return $true
+    }
+
+    return $false
+}
+
 function Get-DateMentions {
     param([string]$Text)
 
     if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
 
-    # Сначала исключаем адресные списки: названия улиц "1 Мая", "15 апреля"
-    # не должны превращаться в даты отключения.
-    $Lines = @($Text -split "`r`n|`n|`r")
-    $DateSource = New-Object System.Collections.Generic.List[string]
-    $InAddressBlock = $false
-
-    foreach ($RawLine in $Lines) {
-        $Line = ([string]$RawLine).Trim()
-        if (-not $Line) {
-            $DateSource.Add('')
-            continue
-        }
-
-        $IsAddressHeader = $Line -match '(?i)^\s*(?:улиц[аы]?|ул\.?|переулк[иов]?|пер\.?|проспект[ы]?|пр-т|шосс[е]?|бульвар[ы]?|бул\.?|проезд[ы]?|набережн[а-я]*|тупик[иов]?)\s*:'
-        $IsDateHeader = $Line -match '(?i)^\s*(?:дата|период|когда|будет отключен|отключение состоится|срок отключения|на период)\b'
-        $IsTerritoryHeader = $Line -match '(?i)^\s*(?:(?:городск\p{L}*|муниципальн\p{L}*)\s+округ|район|г\.о\.|г\.|с\.|село|пгт\.?|пос\.?)\s+[\p{L}]'
-        if ($IsDateHeader -or $IsTerritoryHeader) { $InAddressBlock = $false }
-
-        if ($IsAddressHeader) {
-            $InAddressBlock = $true
-            $DateSource.Add('')
-            continue
-        }
-
-        # В адресном блоке пропускаем строки адресов до следующего заголовка/раздела.
-        if ($InAddressBlock) {
-            if ($Line -match '(?i)^\s*(?:дата|период|время|причина|дополнительно|телефон|контакт)\s*:') {
-                $InAddressBlock = $false
-            }
-            else {
-                $DateSource.Add('')
-                continue
-            }
-        }
-
-        # Также исключаем дату-кандидат, если рядом явно указано, что это улица/переулок/дом.
-        $Line = [regex]::Replace($Line, '(?i)(?:ул\.?|улиц[аы]?|пер\.?|переулк[а-я]*|проспект[а-я]*|шосс[е]?|бульвар[а-я]*|дом|д\.)\s*[\p{L}\d.\- ]{0,50}', ' ')
-        $DateSource.Add($Line)
-    }
-
-    $Source = $DateSource -join "`n"
     $Items = @()
+    $InAddressBlock = $false
+    $LineNumber = 0
+
     $P1 = '(?<![\d.])(?<d>\d{1,2})\s+(?<m>' + $MonthNames + ')(?:\s+(?<y>\d{4}))?(?!\d)'
+    $P2 = '(?<![\d.])(?<d>\d{1,2})\.(?<mo>\d{2})\.(?<y>\d{4})(?!\d)'
 
-    foreach ($Match in [regex]::Matches($Source, $P1, 'IgnoreCase')) {
-        $Day = [int]$Match.Groups['d'].Value
-        $Month = [array]::IndexOf($MonthList, $Match.Groups['m'].Value.ToLowerInvariant()) + 1
-        if ($Day -lt 1 -or $Month -lt 1) { continue }
+    foreach ($RawLine in ($Text -split "`r`n|`n|`r")) {
+        $LineNumber++
+        $Line = ([string]$RawLine).Trim()
 
-        $Year = 2000
-        if ($Match.Groups['y'].Success) { $Year = [int]$Match.Groups['y'].Value }
+        if (-not $Line) { continue }
 
-        try { $null = [datetime]::new($Year, $Month, $Day) } catch { continue }
-
-        $Before = $Source.Substring([Math]::Max(0, $Match.Index - 45), [Math]::Min(45, $Match.Index))
-        $AfterStart = $Match.Index + $Match.Length
-        $After = $Source.Substring($AfterStart, [Math]::Min(45, $Source.Length - $AfterStart))
-        $Context = $Before + ' ' + $After
-
-        # Слова, которые обычно сопровождают дату отключения. При отсутствии
-        # контекста дату всё равно сохраняем, если она находится вне адресного блока.
-        $Items += [pscustomobject]@{
-            D = $Day; M = $MonthList[$Month - 1]; Y = $Match.Groups['y'].Value
-            Score = [int]($Context -match '(?i)отключ|будет произвед|планов|дата|период|состоится|числа|на\s+\d'); Index = $Match.Index
+        # Список улиц начинается со строки "Улицы:" и заканчивается новым разделом
+        if ($Line -match $AddressHeaderRx) {
+            $InAddressBlock = $true
         }
-    }
+        elseif ($Line -match $AddressBlockEndRx) {
+            $InAddressBlock = $false
+        }
 
-    foreach ($Match in [regex]::Matches($Source, '(?<![\d.])(?<d>\d{1,2})\.(?<mo>\d{2})\.(?<y>\d{4})(?!\d)')) {
-        $Day = [int]$Match.Groups['d'].Value
-        $Mon = [int]$Match.Groups['mo'].Value
-        try { $null = [datetime]::new([int]$Match.Groups['y'].Value, $Mon, $Day) } catch { continue }
-        $Items += [pscustomobject]@{ D = $Day; M = $MonthList[$Mon - 1]; Y = $Match.Groups['y'].Value; Score = 1; Index = $Match.Index }
+        foreach ($Match in [regex]::Matches($Line, $P1, 'IgnoreCase')) {
+            $Day = [int]$Match.Groups['d'].Value
+            $Month = [array]::IndexOf($MonthList, $Match.Groups['m'].Value.ToLowerInvariant()) + 1
+
+            if ($Day -lt 1 -or $Month -lt 1) { continue }
+
+            $Year = 2000
+            if ($Match.Groups['y'].Success) { $Year = [int]$Match.Groups['y'].Value }
+
+            try { $null = [datetime]::new($Year, $Month, $Day) } catch { continue }
+
+            # Название улицы, а не дата
+            if (Test-StreetLikeDate -Line $Line -Match $Match -InAddressBlock $InAddressBlock) { continue }
+
+            $Before = $Line.Substring([Math]::Max(0, $Match.Index - 45), [Math]::Min(45, $Match.Index))
+            $AfterStart = $Match.Index + $Match.Length
+            $After = $Line.Substring($AfterStart, [Math]::Min(45, $Line.Length - $AfterStart))
+            $Context = $Before + ' ' + $After
+
+            $Items += [pscustomobject]@{
+                D = $Day
+                M = $MonthList[$Month - 1]
+                Y = $Match.Groups['y'].Value
+                Score = [int]($Context -match '(?i)отключ|будет произвед|планов|дата|период|состоится|числа|на\s+\d')
+                Index = ($LineNumber * 10000) + $Match.Index
+            }
+        }
+
+        foreach ($Match in [regex]::Matches($Line, $P2)) {
+            $Day = [int]$Match.Groups['d'].Value
+            $Mon = [int]$Match.Groups['mo'].Value
+
+            try { $null = [datetime]::new([int]$Match.Groups['y'].Value, $Mon, $Day) } catch { continue }
+
+            $Items += [pscustomobject]@{
+                D = $Day
+                M = $MonthList[$Mon - 1]
+                Y = $Match.Groups['y'].Value
+                Score = 1
+                Index = ($LineNumber * 10000) + $Match.Index
+            }
+        }
     }
 
     if ($Items.Count -eq 0) { return @() }
 
-    # Сначала даты с контекстом отключения; сохраняем порядок появления.
-    $Best = @($Items | Sort-Object -Property @{Expression='Score';Descending=$true}, @{Expression='Index';Descending=$false})
+    # Сначала даты с контекстом отключения; дальше порядок появления в тексте
+    $Best = @($Items | Sort-Object -Property @{Expression = 'Score'; Descending = $true}, @{Expression = 'Index'; Descending = $false})
     $Years = @($Best | Where-Object { $_.Y } | ForEach-Object { $_.Y } | Select-Object -Unique)
     $Out = @()
+
     foreach ($Item in $Best) {
         $Y = $Item.Y
-        if (-not $Y -and $Years.Count -eq 1) { $Y = $Years[0] }
+
+        if ((-not $Y) -and ($Years.Count -eq 1)) {
+            $Y = $Years[0]
+        }
+
         $Value = '{0} {1}' -f $Item.D, $Item.M
+
         if ($Y) { $Value += ' ' + $Y }
+
         if ($Out -notcontains $Value) { $Out += $Value }
     }
+
     return @($Out | Select-Object -First 3)
 }
 
@@ -904,7 +1014,6 @@ function Get-TimePeriods {
     return @($Result)
 }
 
-
 # ============================================================
 # СПРАВОЧНИК НАСЕЛЁННЫХ ПУНКТОВ
 # ============================================================
@@ -948,30 +1057,32 @@ function Get-DirectoryPlaceMentions {
         $Aliases = @($Entry.name) + @($Entry.aliases)
         $Aliases = @($Aliases | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Sort-Object Length -Descending -Unique)
         $Matched = $false
-        $MatchedAlias = ''
 
         foreach ($Alias in $Aliases) {
+            # Быстрая проверка: если названия в тексте нет вообще - дальше не разбираем
+            if ($Source.IndexOf([string]$Alias, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+                continue
+            }
+
             $Escaped = [regex]::Escape([string]$Alias)
             $Pattern = '(?<![\p{L}\p{Nd}])' + $Escaped + '(?![\p{L}\p{Nd}])'
-            $Matches = [regex]::Matches($Source, $Pattern, 'IgnoreCase')
 
-            foreach ($Match in $Matches) {
-                $Start = [Math]::Max(0, $Match.Index - 35)
+            foreach ($Found in [regex]::Matches($Source, $Pattern, 'IgnoreCase')) {
+                $Start = [Math]::Max(0, $Found.Index - 35)
                 $Length = [Math]::Min(100, $Source.Length - $Start)
                 $Context = $Source.Substring($Start, $Length)
 
                 # Без типа населённого пункта принимаем совпадение, если оно похоже
                 # на заголовок адресного блока: «Мирное — ул. ...», «Мирное: ул. ...».
-                $Explicit = $Context -match '(?i)(?:\bс\.?\s*|\bсело\s+|\bпос(?:ёлок|елок)?\s+|\bпгт\.?\s*)' + $Escaped
-                $AddressBlock = $Context -match '(?i)' + $Escaped + '\s*(?:[-–—:,]|\r?\n)\s*(?:ул\.?|улиц|пер\.?|переул|просп|шоссе|дом|д\.)'
-                $LineStart = $Context -match '(?im)(?:^|\r?\n)\s*' + $Escaped + '\s*(?:$|[,;:.])'
+                $Explicit = $Context -match ('(?i)(?:\bс\.?\s*|\bсело\s+|\bпос(?:ёлок|елок)?\s+|\bпгт\.?\s*)' + $Escaped)
+                $AddressBlock = $Context -match ('(?i)' + $Escaped + '\s*(?:[-–—:,]|\r?\n)\s*(?:ул\.?|улиц|пер\.?|переул|просп|шоссе|дом|д\.)')
+                $LineStart = $Context -match ('(?im)(?:^|\r?\n)\s*' + $Escaped + '\s*(?:$|[,;:.])')
 
                 if (-not ($Explicit -or $AddressBlock -or $LineStart)) {
                     continue
                 }
 
                 $Matched = $true
-                $MatchedAlias = [string]$Alias
                 break
             }
 
@@ -980,17 +1091,21 @@ function Get-DirectoryPlaceMentions {
 
         if (-not $Matched) { continue }
 
-        $Kind = [string]$Entry.kind
-        $Prefix = switch ($Kind) {
-            'city' { 'г.' }
-            'urban_settlement' { 'пгт' }
-            'settlement' { 'пос.' }
-            'village' { 'с.' }
-            default { '' }
+        $Prefix = ''
+
+        switch ([string]$Entry.kind) {
+            'city' { $Prefix = 'г.' }
+            'urban_settlement' { $Prefix = 'пгт' }
+            'settlement' { $Prefix = 'пос.' }
+            'village' { $Prefix = 'с.' }
         }
 
         $DisplayName = [string]$Entry.name
-        $PlaceText = if ($Prefix) { '{0} {1}' -f $Prefix, $DisplayName } else { $DisplayName }
+        $PlaceText = $DisplayName
+
+        if ($Prefix) {
+            $PlaceText = '{0} {1}' -f $Prefix, $DisplayName
+        }
 
         $Items += [pscustomobject]@{
             Prio = 1
@@ -1003,9 +1118,11 @@ function Get-DirectoryPlaceMentions {
         # указана у конкретной записи справочника.
         if (-not [string]::IsNullOrWhiteSpace([string]$Entry.admin)) {
             $AdminText = [string]$Entry.admin
+
             if ($AdminText -notmatch '(?i)район|округ') {
                 $AdminText += ' район'
             }
+
             $Items += [pscustomobject]@{
                 Prio = 2
                 Text = $AdminText
@@ -1031,7 +1148,8 @@ function Get-PlaceMentions {
     )
 
     $Source = $Title + "`n" + $Text
-    $Name = '\p{Lu}[\p{L}\-]{2,}(?:\s+\p{Lu}[\p{L}\-]{2,})?'
+    # Пробелы только внутри строки: название не должно захватывать слово со следующей строки
+    $Name = '\p{Lu}[\p{L}\-]{2,}(?:[ \t]+\p{Lu}[\p{L}\-]{2,})?'
     $Items = @()
 
     $Kinds = @{
@@ -1043,17 +1161,17 @@ function Get-PlaceMentions {
     }
 
     # Ключевые слова ищем без учёта регистра, а названия - только с заглавной буквы
-    $P1 = '(?<![\p{L}])(?i:(?:в|во|на)\s+(?<k>селе|селах|городе|городах|пгт|посёлке|поселке|микрорайоне))\s+(?<n>' + $Name + ')'
+    $P1 = '(?<![\p{L}])(?i:(?:в|во|на)\s+(?<k>селе|селах|городе|городах|пгт|посёлке|поселке|микрорайоне))[ \t]+(?<n>' + $Name + ')'
 
     foreach ($Match in [regex]::Matches($Source, $P1)) {
         $Items += [pscustomobject]@{
             Prio = 1
-            Text = ('{0} {1}' -f $Kinds[$Match.Groups['k'].Value.ToLowerInvariant()], $Match.Groups['n'].Value)
-            Name = $Match.Groups['n'].Value
+            Text = ('{0} {1}' -f $Kinds[$Match.Groups['k'].Value.ToLowerInvariant()], (ConvertTo-NameCase -Text $Match.Groups['n'].Value))
+            Name = (ConvertTo-NameCase -Text $Match.Groups['n'].Value)
         }
     }
 
-    $P2 = '(?<![\p{L}/])(?<k>(?i:с\.|г\.|пгт\.?|пос\.))\s*(?<n>' + $Name + ')'
+    $P2 = '(?<![\p{L}/])(?<k>(?i:с\.|г\.|пгт\.?|пос\.))[ \t]*(?<n>' + $Name + ')'
 
     foreach ($Match in [regex]::Matches($Source, $P2)) {
         $K = $Match.Groups['k'].Value.ToLowerInvariant().TrimEnd('.')
@@ -1064,23 +1182,23 @@ function Get-PlaceMentions {
 
         $Items += [pscustomobject]@{
             Prio = 1
-            Text = ('{0} {1}' -f $K, $Match.Groups['n'].Value)
-            Name = $Match.Groups['n'].Value
+            Text = ('{0} {1}' -f $K, (ConvertTo-NameCase -Text $Match.Groups['n'].Value))
+            Name = (ConvertTo-NameCase -Text $Match.Groups['n'].Value)
         }
     }
 
-    $P3 = '(?i:(?:городск\p{L}+|муниципальн\p{L}+)\s+округ\p{L}*)\s+(?<n>' + $Name + ')'
+    $P3 = '(?i:(?:городск\p{L}+|муниципальн\p{L}+)\s+округ\p{L}*)[ \t]+(?<n>' + $Name + ')'
 
     foreach ($Match in [regex]::Matches($Source, $P3)) {
         $Items += [pscustomobject]@{
             Prio = 3
-            Text = ('г.о. {0}' -f $Match.Groups['n'].Value)
-            Name = $Match.Groups['n'].Value
+            Text = ('г.о. {0}' -f (ConvertTo-NameCase -Text $Match.Groups['n'].Value))
+            Name = (ConvertTo-NameCase -Text $Match.Groups['n'].Value)
         }
     }
 
     foreach ($Match in [regex]::Matches($Source, '(?<n>\p{Lu}[\p{L}\-]+)\s+район(?:е|а|ом|ы|ов)?(?![\p{L}])')) {
-        $Adj = $Match.Groups['n'].Value
+        $Adj = (ConvertTo-NameCase -Text $Match.Groups['n'].Value)
         $Adj = $Adj -replace 'ск(?:ом|ого|ому|им|ие|их)$', 'ский'
         $Adj = $Adj -replace 'цк(?:ом|ого|ому|им|ие|их)$', 'цкий'
 
@@ -1503,78 +1621,323 @@ function Invoke-Telegram {
     }
 }
 
+# ============================================================
+# ЛИЧНЫЕ ПРОФИЛИ: ТЕРРИТОРИИ И УЛИЦЫ
+# ============================================================
+
+# Основа слова для поиска в склонённом виде:
+# "Симферопольский" найдёт "Симферопольском", "Киевская" найдёт "Киевской".
+function Get-WordStemPattern {
+    param(
+        [string]$Word
+    )
+
+    $W = $Word.Trim()
+    $Suffix = 2
+
+    if ($W.Length -ge 8) {
+        $Stem = $W.Substring(0, $W.Length - 2)
+        $Suffix = 4
+    }
+    elseif ($W.Length -ge 6) {
+        $Stem = $W.Substring(0, $W.Length - 1)
+    }
+    else {
+        $Stem = $W
+    }
+
+    return ('(?<![\p{L}\p{Nd}])' + [regex]::Escape($Stem) + '\p{L}{0,' + $Suffix + '}(?![\p{L}\p{Nd}])')
+}
+
+# Формы слова для названия территории (с падежами), но БЕЗ форм названий улиц.
+# "Симферополь" найдёт "Симферополя", "в Симферополе", но НЕ "ул. Симферопольская".
+function Get-AreaWordPattern {
+    param(
+        [string]$Word
+    )
+
+    $W = $Word.Trim()
+    $L = $W.ToLowerInvariant()
+    $Start = '(?<![\p{L}\p{Nd}])'
+    $End = '(?![\p{L}\p{Nd}])'
+
+    # Мирное, Веселое: Мирного, Мирном (но не улица "Мирная")
+    if (($L.Length -ge 5) -and ($L -match '(?:ое|ее)$')) {
+        $Base = $W.Substring(0, $W.Length - 2)
+        return ($Start + [regex]::Escape($Base) + '(?:ое|ее|ого|его|ом|ем|ому|ему|ым|им)' + $End)
+    }
+
+    # Симферопольский, Новый: мужской род (район, округ)
+    if (($L.Length -ge 6) -and ($L -match '(?:ий|ый|ой)$')) {
+        $Base = $W.Substring(0, $W.Length - 2)
+        return ($Start + [regex]::Escape($Base) + '(?:ий|ый|ой|ого|его|ом|ем|ому|ему|им|ым|ие|ые|их|ых|ими|ыми)' + $End)
+    }
+
+    # Красная (Поляна): женский род
+    if (($L.Length -ge 5) -and ($L -match '(?:ая|яя)$')) {
+        $Base = $W.Substring(0, $W.Length - 2)
+        return ($Start + [regex]::Escape($Base) + '(?:ая|яя|ой|ей|ую|юю|ою|ею)' + $End)
+    }
+
+    # Обычное название: Симферополь, Джанкой, Судак, Алушта, Саки
+    $Base = $W
+
+    if (($L.Length -ge 4) -and ($L -match '[аяоеиыьй]$')) {
+        $Base = $W.Substring(0, $W.Length - 1)
+    }
+
+    return ($Start + [regex]::Escape($Base) + '(?:[аяеиоуюыьй]|ом|ем|ой|ей|ою|ею|ам|ям)?' + $End)
+}
+
+# Прилагательное от названия: Симферополь -> Симферопольский (для "Симферопольский район")
+function Get-DerivedAdjectivePattern {
+    param(
+        [string]$Word
+    )
+
+    $W = $Word.Trim()
+
+    if ($W.Length -lt 4) { return '' }
+    if ($W -match '(?i)(?:ое|ее|ий|ый|ой|ая|яя)$') { return '' }
+
+    $Endings = '(?:ий|ого|ом|ому|им|ие|их|ими)'
+    $Bases = @($W + 'ск')
+
+    if ($W -match '(?i)ск$') { $Bases += $W }
+    if ($W -match '(?i)[аяоеиыю]$') { $Bases += ($W.Substring(0, $W.Length - 1) + 'ск') }
+
+    $Alts = @($Bases | Select-Object -Unique | ForEach-Object { [regex]::Escape($_) + $Endings })
+
+    return ('(?<![\p{L}\p{Nd}])(?:' + ($Alts -join '|') + ')(?![\p{L}\p{Nd}])')
+}
+
+# Из названия территории из профиля делаем набор шаблонов поиска
+function Get-AreaPatterns {
+    param(
+        [string]$Area
+    )
+
+    if ($null -eq $script:AreaPatternCache) {
+        $script:AreaPatternCache = @{}
+    }
+
+    if ($script:AreaPatternCache.ContainsKey($Area)) {
+        return @($script:AreaPatternCache[$Area])
+    }
+
+    $Patterns = @()
+    $District = ''
+    $NameTokens = @()
+
+    foreach ($Token in @($Area -split '[\s,.\-–—]+' | Where-Object { $_.Length -ge 2 })) {
+        $Lower = $Token.ToLowerInvariant()
+
+        if ($Lower -match '^район') { $District = 'район' }
+        elseif ($Lower -match '^округ') { $District = 'округ' }
+        elseif ($AreaStopWords -contains $Lower) { continue }
+        else { $NameTokens += $Token }
+    }
+
+    if ($NameTokens.Count -gt 0) {
+        $NameRx = (@($NameTokens | ForEach-Object { Get-AreaWordPattern -Word $_ }) -join '[ \t.\-–—]+')
+        $DerivedRx = ''
+
+        if ($NameTokens.Count -eq 1) {
+            $DerivedRx = Get-DerivedAdjectivePattern -Word $NameTokens[0]
+        }
+
+        if ($District) {
+            # "Симферопольский район", "городской округ Судак": название рядом со словом район/округ
+            $Alt = $NameRx
+
+            if ($DerivedRx) {
+                $Alt = '(?:' + $NameRx + '|' + $DerivedRx + ')'
+            }
+
+            # "Судакский городской округ" = "городской округ Судак"
+            if (($District -eq 'округ') -and ($NameTokens.Count -eq 1) -and ($NameTokens[0] -match '(?i)(?:ский|цкий)$') -and ($NameTokens[0].Length -ge 7)) {
+                $NounBase = $NameTokens[0].Substring(0, $NameTokens[0].Length - 4)
+                $Alt = '(?:' + $Alt + '|' + (Get-AreaWordPattern -Word $NounBase) + ')'
+            }
+
+            $Patterns += ($Alt + '(?:[ \t]+\p{L}+){0,2}[ \t]+' + $District + '\p{L}{0,3}(?![\p{L}\p{Nd}])')
+            $Patterns += ('(?<![\p{L}\p{Nd}])' + $District + '\p{L}{0,3}[ \t]+(?:\p{L}+[ \t]+){0,2}' + $Alt)
+        }
+        else {
+            $Patterns += $NameRx
+
+            # Кто выбрал "Симферополь", получает и "Симферопольский район" (как и раньше), но не улицу "Симферопольская"
+            if ($DerivedRx) {
+                $Patterns += ($DerivedRx + '(?:[ \t]+\p{L}+)?[ \t]+(?:район|округ)\p{L}{0,3}(?![\p{L}\p{Nd}])')
+            }
+        }
+    }
+
+    $script:AreaPatternCache[$Area] = $Patterns
+
+    return @($Patterns)
+}
+
+# Упоминается ли территория профиля в тексте.
+# Название ищется как отдельное слово (с падежами) или рядом со словом "район"/"округ".
+# Названия улиц ("Симферопольская", "Бахчисарайская") территорией не считаются.
+function Test-AreaMatch {
+    param(
+        [string]$Area,
+        [string]$Source,
+        [string]$NormSource
+    )
+
+    $Clean = $Area.Trim()
+
+    if (-not $Clean) {
+        return $false
+    }
+
+    foreach ($Pattern in @(Get-AreaPatterns -Area $Clean)) {
+        if ([regex]::IsMatch($Source, $Pattern, 'IgnoreCase')) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
+# Улица профиля ищется в строках с адресами (там есть "ул.", "пер." и т.п. или это список после "Улицы:").
+# Строка с обычной датой ("15 апреля будет отключено...") улицей не считается.
+function Test-StreetMatch {
+    param(
+        [string]$Settlement,
+        [string]$StreetName,
+        [string[]]$Lines,
+        [string]$Source,
+        [string]$NormSource
+    )
+
+    $Name = $StreetName.Trim()
+
+    if (($Name.Length -lt 2) -or ($Settlement.Trim().Length -lt 3)) {
+        return $false
+    }
+
+    # Населённый пункт должен упоминаться в публикации
+    if (-not (Test-AreaMatch -Area $Settlement -Source $Source -NormSource $NormSource)) {
+        return $false
+    }
+
+    $Patterns = @()
+
+    if ($Name -match '\d') {
+        # "15 Апреля", "50 лет Октября": ищем фразу целиком
+        $Patterns += ('(?<![\p{L}\p{Nd}])' + ([regex]::Escape($Name) -replace '\\ ', '\s+') + '(?![\p{L}\p{Nd}])')
+    }
+    else {
+        foreach ($Word in @($Name -split '[\s,.\-–—]+' | Where-Object { $_.Length -ge 3 })) {
+            $Patterns += (Get-WordStemPattern -Word $Word)
+        }
+    }
+
+    if ($Patterns.Count -eq 0) {
+        return $false
+    }
+
+    $InAddress = $false
+
+    foreach ($Line in $Lines) {
+        if ($Line -match $AddressHeaderRx) {
+            $InAddress = $true
+        }
+        elseif ($Line -match $AddressBlockEndRx) {
+            $InAddress = $false
+        }
+
+        $HasStreetWord = $Line -match ('(?i)(?<![\p{L}\p{Nd}])' + $StreetTypeRx + '(?![\p{L}])')
+
+        if ((-not $InAddress) -and (-not $HasStreetWord)) {
+            continue
+        }
+
+        $All = $true
+
+        foreach ($Pattern in $Patterns) {
+            if (-not [regex]::IsMatch($Line, $Pattern, 'IgnoreCase')) {
+                $All = $false
+                break
+            }
+        }
+
+        if ($All) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
 function Get-ProfileMatch {
-    param($Article, $Profile)
+    param(
+        $Article,
+        $Profile
+    )
 
     $Result = [pscustomobject]@{ Match = $false; Addresses = @() }
-    if ($null -eq $Profile) { return $Result }
 
-    $Source = ([string]$Article.Title + "`n" + (@($Article.Lines) -join "`n"))
+    if ($null -eq $Profile) {
+        return $Result
+    }
+
+    $Lines = @($Article.Lines | ForEach-Object { [string]$_ })
+    $Source = ([string]$Article.Title + "`n" + ($Lines -join "`n"))
     $NormSource = Get-NormalizedKey -Text $Source
     $Matched = @()
 
     foreach ($Area in @($Profile.areas)) {
-        $A = [string]$Area
-        $Key = Get-NormalizedKey -Text $A
-        if ($Key.Length -ge 3 -and $NormSource.Contains($Key)) {
-            $Matched += $A
+        if (Test-AreaMatch -Area ([string]$Area) -Source $Source -NormSource $NormSource) {
+            $Matched += [string]$Area
         }
     }
-
-    # Улицы проверяем только в строках адресных списков и только при наличии
-    # выбранного населённого пункта в тексте публикации.
-    $AddressLines = @()
-    $InAddress = $false
-    foreach ($Raw in @($Article.Lines)) {
-        $Line = [string]$Raw
-        if ($Line -match '(?i)^\s*(?:улиц[аы]?|ул\.?|переулк[иов]?|пер\.?|проспект[ы]?|пр-т|шосс[е]?|бульвар[ы]?|проезд[ы]?|набережн[а-я]*)\s*:') {
-            $InAddress = $true
-            $AddressLines += $Line
-            continue
-        }
-        if ($Line -match '(?i)^\s*(?:дата|период|время|причина|дополнительно|телефон|контакт)\s*:') {
-            $InAddress = $false
-        }
-        if ($InAddress) { $AddressLines += $Line }
-    }
-    $AddressSource = $AddressLines -join "`n"
-    $AddressKey = Get-NormalizedKey -Text $AddressSource
 
     foreach ($Street in @($Profile.streets)) {
         $Settlement = [string]$Street.settlement
         $StreetName = [string]$Street.name
-        $SettlementKey = Get-NormalizedKey -Text $Settlement
-        if ($SettlementKey.Length -lt 3 -or $StreetName.Length -lt 2) { continue }
-        $SettlementPattern = '(?i)(?<![\p{L}\p{Nd}])' + [regex]::Escape($Settlement) + '(?![\p{L}\p{Nd}])'
-        $StreetPattern = '(?i)(?<![\p{L}\p{Nd}])' + [regex]::Escape($StreetName) + '(?![\p{L}\p{Nd}])'
-        if ([regex]::IsMatch($Source, $SettlementPattern) -and [regex]::IsMatch($AddressSource, $StreetPattern)) {
+
+        if (Test-StreetMatch -Settlement $Settlement -StreetName $StreetName -Lines $Lines -Source $Source -NormSource $NormSource) {
             $Matched += ('{0}, ул. {1}' -f $Settlement, $StreetName)
         }
     }
 
     $Result.Addresses = @($Matched | Select-Object -Unique)
     $Result.Match = ($Result.Addresses.Count -gt 0)
+
     return $Result
 }
 
 function Get-ProfileForChat {
     param($State, [long]$ChatId)
+
     $Key = [string]$ChatId
-    if ($null -eq $State.user_profiles.PSObject.Properties[$Key]) { return $null }
+
+    if ($null -eq $State.user_profiles.PSObject.Properties[$Key]) {
+        return $null
+    }
+
     return $State.user_profiles.$Key
 }
 
 function Set-ProfileValue {
     param($Profiles, [string]$Key, $Value)
+
     if ($null -eq $Profiles.PSObject.Properties[$Key]) {
         $Profiles | Add-Member -NotePropertyName $Key -NotePropertyValue $Value
-    } else {
+    }
+    else {
         $Profiles.$Key = $Value
     }
 }
 
 function Send-HelpMessage {
     param([long]$ChatId, $Config)
+
     $Help = @'
 Команды личных настроек:
 /start — включить личный профиль
@@ -1595,6 +1958,7 @@ function Send-HelpMessage {
 Район или населённый пункт включает все адреса на этой территории.
 Улица выбирается вместе с населённым пунктом.
 '@
+
     Invoke-Telegram -Method 'sendMessage' -Payload @{chat_id=$ChatId; text=$Help} -Config $Config | Out-Null
 }
 
@@ -1781,7 +2145,8 @@ function Get-Buttons {
     $Rows = @()
 
     $SourceButtonText = '🌐 Открыть на сайте'
-    if ([string]$Article.Url -match '(?i)^https?://(?:www\.)?vk\.com/') {
+
+    if ([string]$Article.Url -match '(?i)^https?://(?:www\.)?vk\.(?:com|ru)/') {
         $SourceButtonText = '🌐 Открыть в VK'
     }
 
@@ -2212,52 +2577,108 @@ function Send-NewArticle {
     foreach ($ChatValue in @($State.subscribers)) {
         $ChatId = [long]$ChatValue
         $Profile = Get-ProfileForChat -State $State -ChatId $ChatId
-        if ($null -eq $Profile) { continue }
-        $Check = Get-ProfileMatch -Article $Article -Profile $Profile
-        if ($Check.Match) {
-            $Destinations += [pscustomobject]@{ chat=$ChatId; addresses=@($Check.Addresses) }
+
+        # $null - этому подписчику не отправлять
+        $Addresses = $null
+
+        if ($null -eq $Profile) {
+            if ($SendEverythingWithoutProfile) { $Addresses = @() }
+        }
+        else {
+            $Check = Get-ProfileMatch -Article $Article -Profile $Profile
+            $IsEmpty = (@($Profile.areas).Count -eq 0) -and (@($Profile.streets).Count -eq 0)
+
+            if ($Check.Match) {
+                $Addresses = @($Check.Addresses)
+            }
+            elseif ($AlwaysSendWarnings -and ($Article.Type -eq 'warning')) {
+                $Addresses = @()
+            }
+            elseif ($SendEverythingWithoutProfile -and $IsEmpty) {
+                $Addresses = @()
+            }
+        }
+
+        if ($null -ne $Addresses) {
+            $Destinations += [pscustomobject]@{ chat = $ChatId; addresses = @($Addresses) }
         }
     }
 
     $ChannelId = [string]$State.channel_id
+
     if ($ChannelId) {
         $ChannelProfile = $State.channel_profiles.$ChannelId
+
         if ($null -ne $ChannelProfile) {
             $Check = Get-ProfileMatch -Article $Article -Profile $ChannelProfile
+
             if ($Check.Match) {
-                $Destinations += [pscustomobject]@{ chat=[long]$ChannelId; addresses=@($Check.Addresses) }
+                $Destinations += [pscustomobject]@{ chat = [long]$ChannelId; addresses = @($Check.Addresses) }
+            }
+            elseif ($AlwaysSendWarnings -and ($Article.Type -eq 'warning')) {
+                $Destinations += [pscustomobject]@{ chat = [long]$ChannelId; addresses = @() }
             }
         }
     }
 
     if ($Destinations.Count -eq 0) {
-        Write-Host ('Фильтры: публикация не подходит ни одному профилю — {0}' -f $Article.Title)
+        Write-Host ('Фильтры: публикация не подходит ни одному профилю - {0}' -f $Article.Title)
         return $true
     }
 
     $Pairs = @()
     $Buttons = Get-Buttons -Article $Article
+
     foreach ($Destination in $Destinations) {
+        # Для каждого получателя своя копия: у кого сработал адрес, тому он выделяется в шапке
         $TargetArticle = [pscustomobject]@{}
+
         foreach ($Property in $Article.PSObject.Properties) {
             $TargetArticle | Add-Member -NotePropertyName $Property.Name -NotePropertyValue $Property.Value
         }
+
         $TargetArticle | Add-Member -NotePropertyName UserAddresses -NotePropertyValue @($Destination.addresses)
 
         $Parts = @(Format-PostParts -Article $TargetArticle)
-        $Sent = Send-Parts -Parts $Parts -Buttons $Buttons -Config $Config -State $State -ChatIds @([long]$Destination.chat) -ReplyTo @{}
+
+        $Sent = Send-Parts `
+            -Parts $Parts `
+            -Buttons $Buttons `
+            -Config $Config `
+            -State $State `
+            -ChatIds @([long]$Destination.chat) `
+            -ReplyTo @{}
+
         if ($Sent.ContainsKey([string]$Destination.chat)) {
-            $Pairs += [pscustomobject]@{ chat=[long]$Destination.chat; id=[long]$Sent[[string]$Destination.chat] }
+            $Pairs += [pscustomobject]@{
+                chat = [long]$Destination.chat
+                id = [long]$Sent[[string]$Destination.chat]
+            }
         }
     }
 
-    if ($Pairs.Count -gt 0) {
+    # Публикации VK в журнал правок не пишем: их нечем перепроверять
+    $IsVkPost = [string]$Article.Url -match '(?i)^https?://(?:www\.)?vk\.(?:com|ru)/'
+
+    if (($Pairs.Count -gt 0) -and (-not $IsVkPost)) {
         $Record = [pscustomobject]@{
-            url=$Article.Url; title=$Article.Title; type=$Article.Type; date=$Article.Date
-            time=$Article.Time; place=$Article.Place; hash=$Article.Hash; lines=@($Article.Lines)
-            first_seen=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); updates=0; sent=@($Pairs)
+            url = $Article.Url
+            title = $Article.Title
+            type = $Article.Type
+            date = $Article.Date
+            time = $Article.Time
+            place = $Article.Place
+            hash = $Article.Hash
+            lines = @($Article.Lines)
+            first_seen = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            updates = 0
+            sent = @($Pairs)
         }
-        $State.articles = @(@(@($State.articles) + @($Record)) | Select-Object -Last $MaxTrackedArticles)
+
+        $State.articles = @(
+            @(@($State.articles) + @($Record)) |
+            Select-Object -Last $MaxTrackedArticles
+        )
     }
 
     return $true
@@ -2279,6 +2700,7 @@ function Send-ChangeNotice {
 
     # Отвечаем только тем получателям, которым была отправлена исходная публикация.
     $ReplyTo = @{}
+
     foreach ($Pair in $PairsSent) {
         $ReplyTo[[string][long]$Pair.chat] = [long]$Pair.id
     }
@@ -2453,54 +2875,168 @@ function Get-VkWallPosts {
     return @($SortedPosts)
 }
 
-
 function Convert-VkPostToArticle {
     param($Post)
 
     $Text = [string]$Post.text
-    $Lines = @($Text -split "`r`n|`n|`r" | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    $Title = if ($Lines.Count -gt 0) { [string]$Lines[0] } else { 'Публикация Крымэнерго во ВКонтакте' }
-    if ($Title.Length -gt 110) { $Title = $Title.Substring(0, 107) + '...' }
+
+    $AllLines = @(
+        $Text -split "`r`n|`n|`r" |
+        ForEach-Object { ($_ -replace '\s+', ' ').Trim() } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    )
 
     $PostId = [long]$Post.id
     $OwnerId = [long]$Post.owner_id
     $Url = 'https://vk.ru/wall{0}_{1}' -f $OwnerId, $PostId
-    $PostDate = [DateTimeOffset]::FromUnixTimeSeconds([long]$Post.date).ToOffset([TimeSpan]::FromHours(3))
-    $Culture = [System.Globalization.CultureInfo]::GetCultureInfo('ru-RU')
-    $DateText = $PostDate.ToString('d MMMM yyyy', $Culture)
 
-    $TimePeriods = @(Get-TimePeriods -Text $Text)
-    $Dates = @(Get-DateMentions -Text ($Title + "`n" + $Text))
-    if ($Dates.Count -eq 0) { $Dates = @($DateText) }
-    $Type = Get-ArticleType -Title $Title -Text ($Title + "`n" + $Text) -TimePeriods $TimePeriods -Lines $Lines
-    $Place = Get-PlaceMentions -Title $Title -Text $Text -Lines $Lines
-    $Reason = Get-Reason -Text ($Title + "`n" + $Text)
-    $Phones = @(Get-Phones -Text $Text)
-    $HashSource = (Get-NormalizedKey -Text $Title) + '|' + (($Lines | ForEach-Object { Get-NormalizedKey -Text $_ }) -join '|')
+    # Дата публикации по Крыму (UTC+3). Месяц берём из своего списка, а не из языка системы.
+    $PostDate = [DateTimeOffset]::FromUnixTimeSeconds([long]$Post.date).ToOffset([TimeSpan]::FromHours(3))
+    $DateText = '{0} {1} {2}' -f $PostDate.Day, $MonthList[$PostDate.Month - 1], $PostDate.Year
+
+    # Ссылки из текста уходят в кнопки, из текста их убираем
+    $Links = @(Get-ExtraLinks -BodyHtml '' -PlainText ($AllLines -join "`n") -ArticleUrl $Url)
+    $CleanLines = @(Remove-UrlsFromLines -Lines $AllLines)
+
+    # Заголовок - первая строка поста
+    $FirstLine = ''
+
+    if ($CleanLines.Count -gt 0) {
+        $FirstLine = [string]$CleanLines[0]
+    }
+
+    $Title = $FirstLine
+
+    if ($Title.Length -gt 110) {
+        $Cut = $Title.LastIndexOf(' ', 107)
+
+        if ($Cut -lt 40) { $Cut = 107 }
+
+        $Title = $Title.Substring(0, $Cut).TrimEnd(' ', ',', ';', ':', '-') + '…'
+    }
+
+    if (-not $Title) {
+        $Title = 'Публикация Крымэнерго во ВКонтакте'
+    }
+
+    # Если первая строка целиком ушла в заголовок, в тексте её не повторяем
+    $BodyLines = $CleanLines
+
+    if (($CleanLines.Count -gt 0) -and ($FirstLine.Length -le 110)) {
+        $BodyLines = @($CleanLines | Select-Object -Skip 1)
+    }
+
+    # Разбор ведём по всему тексту (включая первую строку)
+    $Full = ($CleanLines -join "`n")
+
+    $TimePeriods = @(Get-TimePeriods -Text $Full)
+    $Dates = @(Get-DateMentions -Text $Full)
+
+    if ($Dates.Count -eq 0) {
+        $Dates = @($DateText)
+    }
+
+    $Type = Get-ArticleType -Title $Title -Text $Full -TimePeriods $TimePeriods -Lines $CleanLines
+
+    $TimeNote = ''
+    if ($Full -match '(?i)ориентировочн|примерн|предположительн') {
+        $TimeNote = 'ориентировочно'
+    }
+
+    $Place = Get-PlaceMentions -Title $Title -Text $Full -Lines $CleanLines
+    $Reason = Get-Reason -Text $Full
+    $Phones = @(Get-Phones -Text $Full)
+
+    $HashSource = (Get-NormalizedKey -Text $Title) + '|' +
+        (($BodyLines | ForEach-Object { Get-NormalizedKey -Text $_ }) -join '|')
 
     return [pscustomobject]@{
-        Url = $Url; Title = $Title; Type = $Type; Date = ($Dates -join ', ')
-        Time = ($TimePeriods -join ', '); TimeNote = ''; Place = $Place
-        Reason = $Reason; Phones = $Phones; Lines = $Lines; Links = @()
+        Url = $Url
+        Title = $Title
+        Type = $Type
+        Date = ($Dates -join ', ')
+        Time = ($TimePeriods -join ', ')
+        TimeNote = $TimeNote
+        Place = $Place
+        Reason = $Reason
+        Phones = $Phones
+        Lines = @($BodyLines)
+        Links = $Links
         Hash = (Get-Sha256 -Text $HashSource)
+    }
+}
+
+# Сообщение администратору (тому, кто привязал канал, либо admin_chat_id из config.json)
+function Send-AdminMessage {
+    param(
+        $Config,
+        $State,
+        [string]$Text
+    )
+
+    $Admin = [string]$State.channel_admin_id
+
+    if (-not $Admin) {
+        $Admin = [string]$Config.admin_chat_id
+    }
+
+    if (-not $Admin) {
+        return $false
+    }
+
+    try {
+        Invoke-Telegram -Method 'sendMessage' -Payload @{ chat_id = [long]$Admin; text = $Text } -Config $Config | Out-Null
+        return $true
+    }
+    catch {
+        Write-Warning ('Не удалось написать администратору: {0}' -f $_.Exception.Message)
+        return $false
     }
 }
 
 function Invoke-VkMonitor {
     param($Config, $State)
 
-    $Posts = @(Get-VkWallPosts -Count 10)
+    try {
+        $Posts = @(Get-VkWallPosts -Count 10)
+    }
+    catch {
+        $State.vk_fail_count = [int]$State.vk_fail_count + 1
+
+        Write-Warning ('VK: не удалось прочитать группу ({0} раз подряд): {1}' -f $State.vk_fail_count, $_.Exception.Message)
+
+        # VK молча перестал читаться - предупреждаем администратора один раз
+        if (([int]$State.vk_fail_count -ge $VkAlertAfterFailures) -and (-not [bool]$State.vk_alert_sent)) {
+            $AlertText = '⚠️ Бот уже {0} запусков подряд не может прочитать группу VK Крымэнерго. Публикации с сайта продолжают приходить. Возможно, VK изменил формат или закрыл доступ с серверов GitHub. Подробности в логе запуска (вкладка Actions).' -f $State.vk_fail_count
+
+            if (Send-AdminMessage -Config $Config -State $State -Text $AlertText) {
+                $State.vk_alert_sent = $true
+            }
+        }
+
+        return
+    }
+
+    if ([bool]$State.vk_alert_sent) {
+        [void](Send-AdminMessage -Config $Config -State $State -Text '✅ VK снова читается.')
+        $State.vk_alert_sent = $false
+    }
+
+    $State.vk_fail_count = 0
+
     if ($Posts.Count -eq 0) {
         Write-Host 'VK: публикации не получены; состояние истории не меняем.'
         return
     }
 
     $KnownIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($Id in @($State.vk_known_ids)) { if ($null -ne $Id) { [void]$KnownIds.Add([string]$Id) } }
+
+    foreach ($Id in @($State.vk_known_ids)) {
+        if ($null -ne $Id) { [void]$KnownIds.Add([string]$Id) }
+    }
 
     # Первый запуск: только фиксируем последние 10 ID, ничего не рассылаем.
     if (-not [bool]$State.vk_initialized) {
-        foreach ($Post in $Posts) { [void]$KnownIds.Add([string]$Post.id) }
         $State.vk_known_ids = @($Posts | ForEach-Object { [string]$_.id })
         $State.vk_initialized = $true
         Write-Host ('VK: первичная инициализация. Запомнено {0} последних публикаций; рассылки нет.' -f $Posts.Count)
@@ -2508,21 +3044,27 @@ function Invoke-VkMonitor {
     }
 
     $Candidates = @($Posts | Where-Object { -not $KnownIds.Contains([string]$_.id) })
+
     Write-Host ('VK: проверено последних {0}, новых публикаций: {1}.' -f $Posts.Count, $Candidates.Count)
 
     # Отправка от старых к новым, чтобы сохранить хронологию.
     [array]::Reverse($Candidates)
+
+    # Сюда попадают только обработанные публикации: если отправка оборвалась,
+    # пост не запоминается и будет повторён при следующем запуске.
+    $Processed = @()
+
     foreach ($Post in $Candidates) {
         $Id = [string]$Post.id
         $Article = Convert-VkPostToArticle -Post $Post
+
         Write-Host ('VK candidate #{0}: {1} [{2}]' -f $Id, $Article.Title, $Article.Type)
 
-        if (@($Article.Lines).Count -gt 0 -and $Article.Type -in $SendTypes) {
+        if ((-not [string]::IsNullOrWhiteSpace($Article.Title)) -and ($Article.Type -in $SendTypes)) {
             try {
-                $Handled = Send-NewArticle -Article $Article -Config $Config -State $State
-                if ($Handled) {
+                if (Send-NewArticle -Article $Article -Config $Config -State $State) {
                     Write-Host ('VK: обработано #{0}' -f $Id)
-                    [void]$KnownIds.Add($Id)
+                    $Processed += $Id
                 }
             }
             catch {
@@ -2531,17 +3073,27 @@ function Invoke-VkMonitor {
         }
         else {
             Write-Host ('VK: NOT SENT #{0} (пустой текст или тип отключён)' -f $Id)
-            [void]$KnownIds.Add($Id)
+            $Processed += $Id
         }
     }
 
-    # Храним только ограниченную историю ID. В state.json не сохраняем HTML.
-    $Combined = @(@($Posts | ForEach-Object { [string]$_.id }) + @($State.vk_known_ids))
+    # Храним ограниченную историю ID: обработанные сейчас, уже известные из последних 10 и прежние.
+    $AlreadyKnown = @(
+        $Posts |
+        Where-Object { $KnownIds.Contains([string]$_.id) } |
+        ForEach-Object { [string]$_.id }
+    )
+
+    $Combined = @($Processed) + @($AlreadyKnown) + @($State.vk_known_ids)
     $Seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $Ordered = @()
+
     foreach ($Id in $Combined) {
-        if (-not [string]::IsNullOrWhiteSpace([string]$Id) -and $Seen.Add([string]$Id)) { $Ordered += [string]$Id }
+        if ((-not [string]::IsNullOrWhiteSpace([string]$Id)) -and $Seen.Add([string]$Id)) {
+            $Ordered += [string]$Id
+        }
     }
+
     $State.vk_known_ids = @($Ordered | Select-Object -First 500)
     $State.vk_initialized = $true
 }
@@ -2578,10 +3130,6 @@ $State = Read-JsonFile `
             subscribers = @()
             telegram_update_offset = 0
             articles = @()
-            user_profiles = [pscustomobject]@{}
-            channel_profiles = [pscustomobject]@{}
-            channel_id = ''
-            channel_admin_id = ''
         }
     )
 
@@ -2744,6 +3292,9 @@ $MinuteNow = $Now.Minute
 $Watch = @()
 
 foreach ($Record in (@($State.articles) | Sort-Object { [long]$_.first_seen } -Descending)) {
+    # Публикации VK перепроверять нечем (это не страницы сайта)
+    if ([string]$Record.url -match '(?i)^https?://(?:www\.)?vk\.(?:com|ru)/') { continue }
+
     $AgeHours = ($NowSeconds - [long]$Record.first_seen) / 3600.0
 
     if ($AgeHours -gt $WatchHours) { continue }
