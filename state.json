@@ -309,7 +309,7 @@
     -1004496706158,
     5919862548
   ],
-  "telegram_update_offset": 147031992,
+  "telegram_update_offset": 147031994,
   "articles": [
     {
       "url": "https://vk.ru/wall-129160034_49035",
@@ -2772,7 +2772,8 @@
   "channel_profiles": {
     "-1004496706158": {
       "areas": [
-        "Мирное"
+        "Мирное",
+        "Богдановка"
       ],
       "streets": [
         {
