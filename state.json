@@ -2918,5 +2918,6 @@
   "channel_id": "-1004496706158",
   "channel_admin_id": "5919862548",
   "vk_fail_count": 0,
-  "vk_alert_sent": false
+  "vk_alert_sent": false,
+  "send_attempts": {}
 }
