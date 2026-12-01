@@ -159,7 +159,8 @@
     "https://crimea-energy.ru/about/news/13795-kak-ustroeno-elektrosnabzhenie-kryma-2",
     "https://crimea-energy.ru/about/news/13796-79-80",
     "https://crimea-energy.ru/about/news/13798-grovedenit-neotlozhnykh-rabot",
-    "https://crimea-energy.ru/about/news/13800-o-vozobnovlenii-prijoma-zayavok-na-osushchestvlenie-vremennogo-i-vremenno-peredvizhnogo-tekhnologicheskogo-prisoedineniya-k-elektricheskoj-seti"
+    "https://crimea-energy.ru/about/news/13800-o-vozobnovlenii-prijoma-zayavok-na-osushchestvlenie-vremennogo-i-vremenno-peredvizhnogo-tekhnologicheskogo-prisoedineniya-k-elektricheskoj-seti",
+    "https://crimea-energy.ru/about/news/13812-80-81"
   ],
   "sent_urls": [
     "https://crimea-energy.ru/about/news/13493-vnimanie-remontnye-raboty-4",
@@ -302,7 +303,8 @@
     "https://crimea-energy.ru/about/news/13795-kak-ustroeno-elektrosnabzhenie-kryma-2",
     "https://crimea-energy.ru/about/news/13796-79-80",
     "https://crimea-energy.ru/about/news/13798-grovedenit-neotlozhnykh-rabot",
-    "https://crimea-energy.ru/about/news/13800-o-vozobnovlenii-prijoma-zayavok-na-osushchestvlenie-vremennogo-i-vremenno-peredvizhnogo-tekhnologicheskogo-prisoedineniya-k-elektricheskoj-seti"
+    "https://crimea-energy.ru/about/news/13800-o-vozobnovlenii-prijoma-zayavok-na-osushchestvlenie-vremennogo-i-vremenno-peredvizhnogo-tekhnologicheskogo-prisoedineniya-k-elektricheskoj-seti",
+    "https://crimea-energy.ru/about/news/13812-80-81"
   ],
   "initialized": true,
   "subscribers": [
@@ -2570,6 +2572,8 @@
     }
   ],
   "vk_known_ids": [
+    "49838",
+    "49839",
     "49837",
     "49836",
     "49835",
