@@ -126,7 +126,7 @@ $SettlementListHeaderRx = '(?i)(?:населённ\p{L}*|населенн\p{L}*)
 
 # "Электроснабжение отсутствует" (уже без света) и "будет отключено" (ещё впереди)
 $PresentRx = '(?i)(?<![\p{L}])(?:отсутствует|отсутствуют|отсутствие|отключен[аоы]?(?![\p{L}])|нет\s+(?:электро|энерго|света)|без\s+(?:электро|энерго|света))'
-$FutureRx = '(?i)будет|будут|планиру|произвед|состоится|запланирован|предстоящ'
+$FutureRx = '(?i)(?<!не\s)(?:будет|будут)|планиру|произвед|состоится|запланирован|предстоящ'
 
 # Слова, которые сами по себе ничего не говорят о территории
 $AreaStopWords = @('район', 'района', 'районе', 'округ', 'округа', 'городской', 'городского', 'муниципальный', 'муниципального', 'город', 'города', 'село', 'села', 'пгт', 'пос', 'посёлок', 'поселок', 'г', 'с')
@@ -554,6 +554,11 @@ function Clean-Title {
             $Lower = $T.ToLowerInvariant()
             $T = $Lower.Substring(0, 1).ToUpperInvariant() + $Lower.Substring(1)
         }
+    }
+
+    # "город ДЖАНКОЙ, ДЖАНКОЙСКИЙ район" -> "город Джанкой, Джанкойский район" (слова из 4+ букв, целиком заглавными)
+    if ($T -cmatch '\p{Ll}') {
+        $T = [regex]::Replace($T, '\b\p{Lu}{4,}\b', { param($m) $m.Value.Substring(0, 1) + $m.Value.Substring(1).ToLowerInvariant() })
     }
 
     # Убираем хвост с названием сайта: "... | Крымэнерго", "... - Новости"
@@ -1234,6 +1239,59 @@ function Test-SpanOverlap {
     return $false
 }
 
+# Время публикации страницы (если оно есть в разметке с точностью до минут), иначе 0
+function Get-ArticlePublishedUnix {
+    param(
+        [string]$Html
+    )
+
+    $Patterns = @(
+        '<meta\b[^>]*property\s*=\s*["'']article:published_time["''][^>]*content\s*=\s*["''](?<v>[^"'']+)["'']',
+        '<meta\b[^>]*content\s*=\s*["''](?<v>[^"'']+)["''][^>]*property\s*=\s*["'']article:published_time["'']',
+        '<meta\b[^>]*itemprop\s*=\s*["'']datePublished["''][^>]*content\s*=\s*["''](?<v>[^"'']+)["'']',
+        '<[^>]*itemprop\s*=\s*["'']datePublished["''][^>]*datetime\s*=\s*["''](?<v>[^"'']+)["'']',
+        '"datePublished"\s*:\s*"(?<v>[^"]+)"'
+    )
+
+    foreach ($Pattern in $Patterns) {
+        foreach ($Match in [regex]::Matches($Html, $Pattern, 'IgnoreCase')) {
+            $Value = $Match.Groups['v'].Value.Trim()
+
+            # Только дата без времени - не подходит
+            if ($Value.Length -lt 16) { continue }
+
+            $Culture = [System.Globalization.CultureInfo]::InvariantCulture
+
+            if ($Value -match '(?:Z|[+-]\d{2}:?\d{2})$') {
+                $Parsed = [DateTimeOffset]::MinValue
+
+                if ([DateTimeOffset]::TryParse($Value, $Culture, [System.Globalization.DateTimeStyles]::None, [ref]$Parsed)) {
+                    return $Parsed.ToUnixTimeSeconds()
+                }
+            }
+            else {
+                # Часовой пояс не указан - считаем, что это время по Крыму
+                $Local = [datetime]::MinValue
+
+                if ([datetime]::TryParse($Value, $Culture, [System.Globalization.DateTimeStyles]::None, [ref]$Local)) {
+                    return ([DateTimeOffset]::new($Local, [TimeSpan]::FromHours(3))).ToUnixTimeSeconds()
+                }
+            }
+        }
+    }
+
+    return 0
+}
+
+# Округление до 10 минут как в школе: 21-24 -> 20, 25-29 -> 30, 51 -> 50
+function Round-ToTenMinutes {
+    param(
+        [int]$MinuteOfDay
+    )
+
+    return [int]([Math]::Floor(($MinuteOfDay + 5) / 10) * 10)
+}
+
 function Format-Clock {
     param(
         [int]$Minutes
@@ -1890,6 +1948,16 @@ function Get-SettlementListLine {
         $DirectoryOnly = $true
     }
 
+    # "Изумрудное, Джанкой – улицы: Ватутина, Заводская, ..." - после слова "улицы:" идут УЛИЦЫ, не населённые пункты.
+    # Берём только то, что стоит до него, а дальше (в том числе на следующих строках) названия не читаем.
+    $StreetCut = [regex]::Match($Chunk, '(?i)[\s–—-]*(?:улиц\p{L}*|переул\p{L}*|проспект\p{L}*|бульвар\p{L}*|проезд\p{L}*|набережн\p{L}*|тупик\p{L}*)\s*:')
+
+    if ($StreetCut.Success) {
+        $Chunk = $Chunk.Substring(0, $StreetCut.Index)
+        $State.InAddr = $true
+        $State.Active = $false
+    }
+
     if ([string]::IsNullOrWhiteSpace($Chunk)) { return @() }
 
     $Tokens = @()
@@ -1935,8 +2003,9 @@ function Get-SettlementListLine {
 
             $Resolved += [pscustomobject]@{ Text = $Display; InDirectory = $true }
         }
-        elseif ($Token -cmatch '^\p{Lu}[\p{L}\-]+(?:[ \t]+\p{Lu}[\p{L}\-]+){0,2}$') {
-            # Названия нет в справочнике, но стоит в списке населённых пунктов: берём как есть
+        elseif (($Token -cmatch '^\p{Lu}[\p{L}\-]+(?:[ \t]+\p{Lu}[\p{L}\-]+){0,2}$') -and ($Token -notmatch '(?i)(?:(?:ск|цк)(?:ая|ой|ую|ий|ого|ие|их)|(?:ов|ев|ёв|ин|ын)(?:а|ой|ым)?|ого|его|ная|ной|ний|ный|ая|яя|ой|ий|ый)$')) {
+            # Названия нет в справочнике, но стоит в списке населённых пунктов: берём как есть.
+            # Слова, похожие на названия улиц ("Заводская", "Ленина", "Крупской"), не берём.
             $Resolved += [pscustomobject]@{ Text = (ConvertTo-NameCase -Text $Token); InDirectory = $false }
         }
     }
@@ -2108,12 +2177,26 @@ function Format-PlaceSummary {
     if ($Towns.Count -gt ($MaxShown + 1)) {
         $Out += @($Towns | Select-Object -First $MaxShown)
         $Out += ('и ещё {0}' -f ($Towns.Count - $MaxShown))
-    }
-    else {
-        $Out += $Towns
+
+        # Населённых пунктов много: районы и округа в шапку не выносим, это лишнее
+        return ($Out -join ', ')
     }
 
-    $Out += @($Areas | Select-Object -First 2)
+    $Out += $Towns
+
+    # Район или округ называем, только если он не повторяет уже названный город
+    # ("городской округ Джанкой" при "г. Джанкой")
+    $TownNames = @($Towns | ForEach-Object { $_ -replace '^(?:г\.|с\.|пгт|пос\.|мкр\.)\s+', '' })
+
+    foreach ($Area in @($Areas | Select-Object -First 2)) {
+        $Redundant = $false
+
+        foreach ($TownName in $TownNames) {
+            if ($TownName -and ($Area -match [regex]::Escape($TownName))) { $Redundant = $true }
+        }
+
+        if (-not $Redundant) { $Out += $Area }
+    }
 
     return ($Out -join ', ')
 }
@@ -2392,7 +2475,8 @@ function Get-OutageSchedule {
     param(
         [string]$Title,
         [string[]]$Lines,
-        [datetime]$RefDate
+        [datetime]$RefDate,
+        [long]$PublishedUnix = 0
     )
 
     $DocLines = @($Lines | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
@@ -2418,6 +2502,7 @@ function Get-OutageSchedule {
     $InAddr = $false
     $LineNo = 0
     $ListState = [pscustomobject]@{ Active = $false; InAddr = $false }
+    $PresentAny = $false
 
     foreach ($Line in $AllLines) {
         $LineNo++
@@ -2455,6 +2540,7 @@ function Get-OutageSchedule {
         $LineRestore = @($LineAll | Where-Object { $_.Role -eq 'on' })
         $LineDuration = Get-LineDuration -Line $Line
         $Present = ($Line -match $PresentRx) -and ($Line -notmatch $FutureRx)
+        if ($Present) { $PresentAny = $true }
 
         foreach ($Item in $LineTimes) {
             $AllTimeItems += $Item
@@ -2589,6 +2675,14 @@ function Get-OutageSchedule {
         $Group.Lines += $Entry.Lines
     }
 
+    # Район или округ сам по себе территорией без времени не считаем, а то, что уже есть
+    # в группах с временем, повторно не выносим ("время не указано: Джанкойский район" - лишнее)
+    $Covered = @()
+
+    foreach ($CoveredGroup in $Merged.Values) { $Covered += @($CoveredGroup.Places) }
+
+    $UnscheduledPlaces = @($UnscheduledPlaces | Where-Object { ($_ -notmatch 'район|округ|^г\.о\.') -and ($Covered -notcontains $_) })
+
     $Groups = @()
 
     # Расписание из групп показываем, если групп несколько или есть территории без времени
@@ -2646,7 +2740,82 @@ function Get-OutageSchedule {
     $HasRange = @($Distinct | Where-Object { $_.Kind -eq 'range' }).Count -gt 0
     $HasUntil = @($Distinct | Where-Object { $_.Kind -eq 'until' }).Count -gt 0
 
+    # Свет УЖЕ выключен, а когда начали - не сказано: началом считаем время публикации поста,
+    # округлённое до 10 минут. Конец берём из текста ("до 19:00") или считаем по длительности ("3 часа").
+    $ImplicitUsed = $false
+    $ImplicitTimes = @()
+    $ImplicitDates = @()
+    $ImplicitRestore = ''
+    $ImplicitDuration = ''
+
+    $HasStart = @($Distinct | Where-Object { @('range', 'from', 'at') -contains $_.Kind }).Count -gt 0
+
+    if (($PublishedUnix -gt 0) -and $PresentAny -and (-not $HasStart) -and ($Groups.Count -eq 0)) {
+        $Published = [DateTimeOffset]::FromUnixTimeSeconds($PublishedUnix).ToOffset([TimeSpan]::FromHours(3))
+        $StartMin = Round-ToTenMinutes -MinuteOfDay (($Published.Hour * 60) + $Published.Minute)
+        $DayShift = 0
+
+        # 23:57 округляется до 00:00 следующих суток
+        if ($StartMin -ge 1440) {
+            $StartMin -= 1440
+            $DayShift = 1
+        }
+
+        $EndMin = $null
+        $UntilItems = @($Distinct | Where-Object { $_.Kind -eq 'until' })
+
+        if ($UntilItems.Count -gt 0) {
+            $EndMin = $UntilItems[0].EndMin
+        }
+        elseif (($null -ne $FirstDuration) -and ($FirstDuration.Kind -eq 'exact')) {
+            $EndMin = ($StartMin + $FirstDuration.Minutes) % 1440
+        }
+
+        if ($null -ne $EndMin) {
+            $Span = ($EndMin - $StartMin + 1440) % 1440
+
+            if (($Span -eq 0) -or ($Span -gt 960)) {
+                $EndMin = $null
+            }
+        }
+
+        if ($null -ne $EndMin) {
+            $ImplicitItem = [pscustomobject]@{ Kind = 'range'; StartMin = $StartMin; EndMin = $EndMin; Approx = $true; Index = 0; Length = 0 }
+
+            if ($null -eq $FirstDuration) {
+                $ImplicitDuration = Format-Duration -Minutes (($EndMin - $StartMin + 1440) % 1440)
+            }
+        }
+        else {
+            $ImplicitItem = [pscustomobject]@{ Kind = 'from'; StartMin = $StartMin; EndMin = $null; Approx = $true; Index = 0; Length = 0 }
+
+            # Длительность не точная ("до 6 часов", "от 3 до 6 часов") - даём вилку времени включения
+            if ($null -ne $FirstDuration) {
+                if ($FirstDuration.Kind -eq 'upper') {
+                    $ImplicitRestore = 'не позднее ' + (Format-Clock -Minutes (($StartMin + $FirstDuration.Minutes) % 1440))
+                }
+                elseif ($FirstDuration.Kind -eq 'range') {
+                    $ImplicitRestore = 'между {0} и {1}' -f (Format-Clock -Minutes (($StartMin + $FirstDuration.MinMinutes) % 1440)), (Format-Clock -Minutes (($StartMin + $FirstDuration.Minutes) % 1440))
+                }
+            }
+        }
+
+        $ImplicitUsed = $true
+        $ImplicitTimes = @(Format-TimeItem -Item $ImplicitItem)
+
+        # Даты в тексте нет - берём день публикации
+        if (@($AllDateItems | Where-Object { -not $_.Rel }).Count -eq 0) {
+            $PublishedDay = $Published.Date.AddDays($DayShift)
+            $ImplicitDates = @('{0} {1} {2}' -f $PublishedDay.Day, $MonthList[$PublishedDay.Month - 1], $PublishedDay.Year)
+        }
+    }
+
     return [pscustomobject]@{
+        Implicit = $ImplicitUsed
+        ImplicitTimes = @($ImplicitTimes)
+        ImplicitDates = @($ImplicitDates)
+        ImplicitRestore = $ImplicitRestore
+        ImplicitDuration = $ImplicitDuration
         Dates = @(ConvertTo-DateStringList -Items $AllDateItems -RefDate $RefDate)
         Times = @($TimeStrings)
         Restore = @($RestoreStrings)
@@ -2794,6 +2963,19 @@ function Get-Article {
         return $null
     }
 
+    # Время публикации: из страницы (если указано с минутами), иначе момент, когда бот увидел пост
+    # (при повторной проверке - момент первого появления, чтобы результат не менялся)
+    $PublishedUnix = Get-ArticlePublishedUnix -Html $Html
+    $PublishedSource = 'времени публикации поста'
+    $NowUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+
+    if (($PublishedUnix -le 0) -or ($PublishedUnix -gt ($NowUnix + 3600)) -or ($PublishedUnix -lt ($NowUnix - 172800))) {
+        $PublishedUnix = $NowUnix
+        $PublishedSource = 'времени появления поста на сайте'
+
+        if ($RefUnix -gt 0) { $PublishedUnix = $RefUnix }
+    }
+
     $BodyHtml = Get-ArticleBodyHtml -Html $Html
     $RawLines = @(Get-BodyLines -BodyHtml $BodyHtml -Title '')
     $Title = Get-ArticleTitle -Html $Html -FallbackTitle $FallbackTitle -BodyLines $RawLines
@@ -2814,7 +2996,7 @@ function Get-Article {
     $Schedule = $null
 
     try {
-        $Schedule = Get-OutageSchedule -Title $Title -Lines $Lines -RefDate $Ref
+        $Schedule = Get-OutageSchedule -Title $Title -Lines $Lines -RefDate $Ref -PublishedUnix $PublishedUnix
     }
     catch {
         Write-Warning ('Не удалось построить расписание: {0}' -f $_.Exception.Message)
@@ -2851,6 +3033,28 @@ function Get-Article {
     }
 
     $Place = Format-PlaceSummary -Places $PlaceList
+
+    # "Электроснабжение отсутствует", а начало не названо: начало = время публикации (округлено до 10 минут)
+    $ImplicitDuration = ''
+    $ImplicitRestore = ''
+    $ImplicitStart = $false
+
+    if (($Type -eq 'outage') -and ($null -ne $Schedule) -and $Schedule.Implicit) {
+        $ImplicitStart = $true
+        $TimePeriods = @($Schedule.ImplicitTimes)
+
+        if (@($Schedule.ImplicitDates).Count -gt 0) { $Dates = @($Schedule.ImplicitDates) }
+
+        $ImplicitDuration = [string]$Schedule.ImplicitDuration
+        $ImplicitRestore = [string]$Schedule.ImplicitRestore
+        $TimeNote = 'ориентировочно, начало - по ' + $PublishedSource
+    }
+
+    # Дата отключения в тексте не названа - значит это день публикации
+    if (($Type -eq 'outage') -and ($Dates.Count -eq 0)) {
+        $PublishedDay = [DateTimeOffset]::FromUnixTimeSeconds($PublishedUnix).ToOffset([TimeSpan]::FromHours(3)).Date
+        $Dates = @('{0} {1} {2}' -f $PublishedDay.Day, $MonthList[$PublishedDay.Month - 1], $PublishedDay.Year)
+    }
     $Reason = Get-Reason -Text ($Title + "`n" + $Text)
     $Phones = @(Get-Phones -Text $Text)
 
@@ -2864,11 +3068,11 @@ function Get-Article {
         Date = ($Dates -join ', ')
         Time = ($TimePeriods -join ', ')
         TimeNote = $TimeNote
-        Duration = $(if ($null -ne $Schedule) { [string]$Schedule.Duration } else { '' })
-        Now = $(if ($null -ne $Schedule) { [bool]$Schedule.Now } else { $false })
+        Duration = $(if ($null -ne $Schedule) { if ($Schedule.Duration) { [string]$Schedule.Duration } else { $ImplicitDuration } } else { '' })
+        Now = $(if (($null -ne $Schedule) -and (-not $ImplicitStart)) { [bool]$Schedule.Now } else { $false })
         Groups = $(if ($null -ne $Schedule) { @($Schedule.Groups) } else { @() })
         Restore = (@($RestoreTimes) -join ', ')
-        EstimatedEnd = $(if ($null -ne $Schedule) { [string]$Schedule.EstimatedEnd } else { '' })
+        EstimatedEnd = $(if ($ImplicitStart) { $ImplicitRestore } elseif ($null -ne $Schedule) { [string]$Schedule.EstimatedEnd } else { '' })
         Place = $Place
         Places = @($PlaceList)
         Reason = $Reason
@@ -3671,15 +3875,25 @@ function Format-PostParts {
         $Facts += ('📌 <b>ВАШ АДРЕС:</b> {0}' -f $AddressText)
     }
 
-    # Если в публикации несколько расписаний - сразу показываем то, что относится к адресу из профиля
-    foreach ($WhenLine in @($Article.UserWhen | Where-Object { $null -ne $_ })) {
+    # Если в публикации несколько расписаний - сразу показываем то, что относится к адресу из профиля.
+    # "Время не указано" не пишем, если для адреса есть конкретное время.
+    $UserLines = @($Article.UserWhen | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    $SpecificLines = @($UserLines | Where-Object { $_ -ne 'время не указано' })
+
+    if ($SpecificLines.Count -gt 0) { $UserLines = $SpecificLines }
+
+    foreach ($WhenLine in $UserLines) {
         $Facts += ('⏰ <b>Для вас:</b> {0}' -f (ConvertTo-TgHtml -Text ([string]$WhenLine)))
     }
 
     $ShownGroups = @($Article.Groups | Where-Object { $null -ne $_ })
     $MultiGroups = ($Article.Type -eq 'outage') -and ($ShownGroups.Count -ge 2)
 
-    if ($MultiGroups) {
+    if ($MultiGroups -and ($UserLines.Count -gt 0)) {
+        # Для получателя уже названо его время - полный список расписаний дублировать не нужно
+        $Facts += ('ℹ️ <i>В публикации несколько расписаний ({0}), остальные - в подробностях</i>' -f $ShownGroups.Count)
+    }
+    elseif ($MultiGroups) {
         # Несколько дат/времён: по строке на каждое, под ней - территории
         $Facts += '🗓 <b>Когда и где:</b>'
         $Shown = 0
@@ -3747,7 +3961,7 @@ function Format-PostParts {
             $Facts += ('🔌 <b>Включат:</b> {0}' -f (ConvertTo-TgHtml -Text ([string]$Article.Restore)))
         }
         elseif ($Article.EstimatedEnd) {
-            $Facts += ('🔌 <b>Включат:</b> {0} <i>(расчёт: начало + длительность)</i>' -f (ConvertTo-TgHtml -Text ([string]$Article.EstimatedEnd)))
+            $Facts += ('🔌 <b>Включат:</b> {0}' -f (ConvertTo-TgHtml -Text ([string]$Article.EstimatedEnd)))
         }
     }
 
@@ -4378,7 +4592,7 @@ function Convert-VkPostToArticle {
     $Schedule = $null
 
     try {
-        $Schedule = Get-OutageSchedule -Title '' -Lines $CleanLines -RefDate $Ref
+        $Schedule = Get-OutageSchedule -Title '' -Lines $CleanLines -RefDate $Ref -PublishedUnix ([long]$Post.date)
     }
     catch {
         Write-Warning ('VK: не удалось построить расписание: {0}' -f $_.Exception.Message)
@@ -4418,6 +4632,22 @@ function Convert-VkPostToArticle {
     }
 
     $Place = Format-PlaceSummary -Places $PlaceList
+
+    # "Электроснабжение отсутствует", а начало не названо: начало = время публикации поста (округлено до 10 минут)
+    $ImplicitDuration = ''
+    $ImplicitRestore = ''
+    $ImplicitStart = $false
+
+    if (($Type -eq 'outage') -and ($null -ne $Schedule) -and $Schedule.Implicit) {
+        $ImplicitStart = $true
+        $TimePeriods = @($Schedule.ImplicitTimes)
+
+        if (@($Schedule.ImplicitDates).Count -gt 0) { $Dates = @($Schedule.ImplicitDates) }
+
+        $ImplicitDuration = [string]$Schedule.ImplicitDuration
+        $ImplicitRestore = [string]$Schedule.ImplicitRestore
+        $TimeNote = 'ориентировочно, начало - по времени публикации поста'
+    }
     $Reason = Get-Reason -Text $Full
     $Phones = @(Get-Phones -Text $Full)
 
@@ -4431,11 +4661,11 @@ function Convert-VkPostToArticle {
         Date = ($Dates -join ', ')
         Time = ($TimePeriods -join ', ')
         TimeNote = $TimeNote
-        Duration = $(if ($null -ne $Schedule) { [string]$Schedule.Duration } else { '' })
-        Now = $(if ($null -ne $Schedule) { [bool]$Schedule.Now } else { $false })
+        Duration = $(if ($null -ne $Schedule) { if ($Schedule.Duration) { [string]$Schedule.Duration } else { $ImplicitDuration } } else { '' })
+        Now = $(if (($null -ne $Schedule) -and (-not $ImplicitStart)) { [bool]$Schedule.Now } else { $false })
         Groups = $(if ($null -ne $Schedule) { @($Schedule.Groups) } else { @() })
         Restore = (@($RestoreTimes) -join ', ')
-        EstimatedEnd = $(if ($null -ne $Schedule) { [string]$Schedule.EstimatedEnd } else { '' })
+        EstimatedEnd = $(if ($ImplicitStart) { $ImplicitRestore } elseif ($null -ne $Schedule) { [string]$Schedule.EstimatedEnd } else { '' })
         Place = $Place
         Places = @($PlaceList)
         Reason = $Reason
