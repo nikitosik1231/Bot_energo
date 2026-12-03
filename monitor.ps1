@@ -1721,6 +1721,8 @@ function Get-SettlementDirectory {
         $Data = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
         $script:SettlementDirectory = @($Data.settlements)
         $script:SettlementKeyIndex = $null
+        $script:SettlementStemIndex = $null
+        $script:AliasRegexCache = $null
 
         # Названия и синонимы сортируем один раз (самые длинные первыми), а не при каждой проверке
         foreach ($Entry in $script:SettlementDirectory) {
@@ -1899,74 +1901,158 @@ function Test-ListLine {
     return ($Line.Length -le 40)
 }
 
-# Названия населённых пунктов из одной строки списка. State помнит, что мы уже внутри списка.
-#  - после заголовка "В населённых пунктах:" берём все названия (через запятую, точку с запятой, с переносами строк);
-#  - слова "село", "город" рядом с каждым названием не нужны;
-#  - внутри списка улиц ("Улицы: ...") ничего не берём - там улицы;
-#  - без заголовка принимаем строку, где большинство названий есть в справочнике.
-function Get-SettlementListLine {
+# Знак вида населённого пункта по записям справочника ("с.", "г.", "пгт", "пос."); если виды разные - без знака
+function Get-KindPrefix {
     param(
-        [string]$Line,
-        $State
+        $Entries
     )
 
-    if ([string]::IsNullOrWhiteSpace($Line)) { return @() }
+    $Kinds = @(@($Entries) | ForEach-Object { [string]$_.kind } | Select-Object -Unique)
 
-    if ($Line -match $AddressHeaderRx) {
-        $State.InAddr = $true
-        $State.Active = $false
-        return @()
+    if ($Kinds.Count -ne 1) { return '' }
+
+    switch ($Kinds[0]) {
+        'city' { return 'г.' }
+        'urban_settlement' { return 'пгт' }
+        'settlement' { return 'пос.' }
+        'village' { return 'с.' }
     }
 
-    if ($Line -match $AddressBlockEndRx) {
-        $State.InAddr = $false
+    return ''
+}
+
+# Индекс по первым трём буквам названий: чтобы искать названия с падежами ("Джанкоя", "в Мирном"),
+# не перебирая весь справочник
+function Get-SettlementStemIndex {
+    if ($null -ne $script:SettlementStemIndex) {
+        return $script:SettlementStemIndex
     }
 
-    $Chunk = ''
-    $HeaderMode = $false
-    $Header = [regex]::Match($Line, $SettlementListHeaderRx)
+    $Index = @{}
 
-    if ($Header.Success) {
-        $State.Active = $true
-        $HeaderMode = $true
-        $Chunk = $Header.Groups['rest'].Value
-    }
-    elseif ($State.Active) {
-        if (Test-ListLine -Line $Line) {
-            $HeaderMode = $true
-            $Chunk = $Line
+    foreach ($Entry in @(Get-SettlementDirectory)) {
+        foreach ($Alias in @($Entry.AliasList)) {
+            $Key = Get-DirectoryKey -Text ([string]$Alias)
+
+            if ($Key.Length -lt 3) { continue }
+
+            $Prefix = $Key.Substring(0, 3)
+
+            if (-not $Index.ContainsKey($Prefix)) {
+                $Index[$Prefix] = @()
+            }
+
+            $Index[$Prefix] += [pscustomobject]@{ Entry = $Entry; Alias = [string]$Alias }
         }
-        else {
-            $State.Active = $false
+    }
+
+    $script:SettlementStemIndex = $Index
+
+    return $Index
+}
+
+# Шаблон одного названия со всеми падежами; "Симферополь" подходит к "в Симферополе", но НЕ к улице "Симферопольская"
+function Get-AliasRegex {
+    param(
+        [string]$Alias
+    )
+
+    if ($null -eq $script:AliasRegexCache) {
+        $script:AliasRegexCache = @{}
+    }
+
+    if (-not $script:AliasRegexCache.ContainsKey($Alias)) {
+        $Patterns = @(Get-AreaPatterns -Area $Alias)
+        $Regex = $null
+
+        if ($Patterns.Count -gt 0) {
+            $Regex = [regex]::new('^(?:' + $Patterns[0] + ')$', 'IgnoreCase')
+        }
+
+        $script:AliasRegexCache[$Alias] = $Regex
+    }
+
+    return $script:AliasRegexCache[$Alias]
+}
+
+# Записи справочника для названия: сначала точное совпадение (с синонимами), потом с падежами
+function Find-SettlementEntries {
+    param(
+        [string]$Token
+    )
+
+    $Key = Get-DirectoryKey -Text $Token
+
+    if ($Key.Length -lt 3) { return @() }
+
+    $Exact = Get-SettlementKeyIndex
+
+    if ($Exact.ContainsKey($Key)) {
+        return @($Exact[$Key])
+    }
+
+    $Stem = Get-SettlementStemIndex
+    $Prefix = $Key.Substring(0, 3)
+
+    if (-not $Stem.ContainsKey($Prefix)) { return @() }
+
+    $Found = @()
+
+    foreach ($Candidate in @($Stem[$Prefix])) {
+        $Regex = Get-AliasRegex -Alias $Candidate.Alias
+
+        if (($null -ne $Regex) -and $Regex.IsMatch($Token)) {
+            if ($Found -notcontains $Candidate.Entry) {
+                $Found += $Candidate.Entry
+            }
         }
     }
 
-    $DirectoryOnly = $false
+    return @($Found)
+}
 
-    if ((-not $HeaderMode) -and (-not $State.InAddr) -and (@($Line -split '[,;]').Count -ge 3)) {
-        $Chunk = $Line
-        $DirectoryOnly = $true
+# Место из явного упоминания ("в селе Мирном", "с. Мирное"): если оно есть в справочнике,
+# берём правильное название и знак из справочника ("с. Мирное")
+function New-SettlementItem {
+    param(
+        [string]$RawName,
+        [string]$Prefix
+    )
+
+    $Name = ConvertTo-NameCase -Text $RawName
+    $Entries = @(Find-SettlementEntries -Token $Name)
+
+    if ($Entries.Count -gt 0) {
+        $Canonical = [string]$Entries[0].name
+        $KindPrefix = Get-KindPrefix -Entries $Entries
+
+        if (-not $KindPrefix) { $KindPrefix = $Prefix }
+
+        return [pscustomobject]@{ Prio = 1; Text = (('{0} {1}' -f $KindPrefix, $Canonical).Trim()); Name = $Canonical }
     }
 
-    # "Изумрудное, Джанкой – улицы: Ватутина, Заводская, ..." - после слова "улицы:" идут УЛИЦЫ, не населённые пункты.
-    # Берём только то, что стоит до него, а дальше (в том числе на следующих строках) названия не читаем.
-    $StreetCut = [regex]::Match($Chunk, '(?i)[\s–—-]*(?:улиц\p{L}*|переул\p{L}*|проспект\p{L}*|бульвар\p{L}*|проезд\p{L}*|набережн\p{L}*|тупик\p{L}*)\s*:')
+    return [pscustomobject]@{ Prio = 1; Text = (('{0} {1}' -f $Prefix, $Name).Trim()); Name = $Name }
+}
 
-    if ($StreetCut.Success) {
-        $Chunk = $Chunk.Substring(0, $StreetCut.Index)
-        $State.InAddr = $true
-        $State.Active = $false
-    }
-
-    if ([string]::IsNullOrWhiteSpace($Chunk)) { return @() }
+# Названия через запятую -> населённые пункты. Решает справочник (с синонимами и падежами):
+#  heading  - стоит перед словом "улицы:" ("Изумрудное, Джанкой – улицы: ..."): берём и неизвестные названия;
+#  list     - внутри списка после "В населённых пунктах:": берём и неизвестные названия;
+#  majority - всё остальное: берём, только если большая часть названий есть в справочнике.
+# Названия, похожие на улицы ("Заводская", "Симферопольская", "Джанкойская", "Ленина"), как неизвестные не принимаются.
+function Resolve-SettlementTokens {
+    param(
+        [string]$Text,
+        [string]$Mode
+    )
 
     $Tokens = @()
 
-    foreach ($Raw in ($Chunk -split '[,;]')) {
+    foreach ($Raw in ($Text -split ',')) {
         $Token = ($Raw -replace '\([^)]*\)', ' ')
         $Token = ($Token -replace '\s+', ' ').Trim(' ', '.', ':', '–', '—', '-')
+        $Token = $Token -replace '(?i)^(?:в|во|на|для|из)\s+', ''
         $Token = $Token -replace '(?i)^(?:с|г|пгт|пос|мкр|д)\.\s*', ''
-        $Token = $Token -replace '(?i)^(?:село|город|посёлок|поселок|пгт|микрорайон)\s+', ''
+        $Token = $Token -replace '(?i)^(?:село|селе|город|городе|посёлок|посёлке|поселок|поселке|пгт|микрорайон)\s+', ''
         $Token = ($Token -replace '\s+', ' ').Trim()
 
         if (($Token.Length -lt 3) -or ($Token.Length -gt 40)) { continue }
@@ -1978,39 +2064,30 @@ function Get-SettlementListLine {
 
     if ($Tokens.Count -eq 0) { return @() }
 
-    $KeyIndex = Get-SettlementKeyIndex
     $Resolved = @()
 
     foreach ($Token in $Tokens) {
-        $Key = Get-DirectoryKey -Text $Token
+        $Entries = @(Find-SettlementEntries -Token $Token)
 
-        if ($KeyIndex.ContainsKey($Key)) {
-            $Matches2 = @($KeyIndex[$Key])
-            $Kinds = @($Matches2 | ForEach-Object { [string]$_.kind } | Select-Object -Unique)
-            $Prefix = ''
+        if ($Entries.Count -gt 0) {
+            $Prefix = Get-KindPrefix -Entries $Entries
+            $Display = [string]$Entries[0].name
 
-            if ($Kinds.Count -eq 1) {
-                switch ($Kinds[0]) {
-                    'city' { $Prefix = 'г.' }
-                    'urban_settlement' { $Prefix = 'пгт' }
-                    'settlement' { $Prefix = 'пос.' }
-                    'village' { $Prefix = 'с.' }
-                }
-            }
-
-            $Display = [string]$Matches2[0].name
             if ($Prefix) { $Display = '{0} {1}' -f $Prefix, $Display }
 
             $Resolved += [pscustomobject]@{ Text = $Display; InDirectory = $true }
         }
-        elseif (($Token -cmatch '^\p{Lu}[\p{L}\-]+(?:[ \t]+\p{Lu}[\p{L}\-]+){0,2}$') -and ($Token -notmatch '(?i)(?:(?:ск|цк)(?:ая|ой|ую|ий|ого|ие|их)|(?:ов|ев|ёв|ин|ын)(?:а|ой|ым)?|ого|его|ная|ной|ний|ный|ая|яя|ой|ий|ый)$')) {
-            # Названия нет в справочнике, но стоит в списке населённых пунктов: берём как есть.
-            # Слова, похожие на названия улиц ("Заводская", "Ленина", "Крупской"), не берём.
+        elseif (
+            ($Mode -ne 'majority') -and
+            ($Token -cmatch '^\p{Lu}[\p{L}\-]+(?:[ \t]+\p{Lu}[\p{L}\-]+){0,2}$') -and
+            ($Token -notmatch '(?i)(?:(?:ск|цк)(?:ая|ой|ую|ий|ого|ие|их)|(?:ов|ев|ёв|ин|ын)(?:а|ой|ым)?|ого|его|ная|ной|ний|ный|ая|яя|ой|ий|ый)$')
+        ) {
+            # Названия нет в справочнике, но оно стоит там, где перечисляют населённые пункты
             $Resolved += [pscustomobject]@{ Text = (ConvertTo-NameCase -Text $Token); InDirectory = $false }
         }
     }
 
-    if ($DirectoryOnly) {
+    if ($Mode -eq 'majority') {
         $Hits = @($Resolved | Where-Object { $_.InDirectory })
 
         if (($Hits.Count / [double]$Tokens.Count) -lt 0.6) { return @() }
@@ -2019,6 +2096,75 @@ function Get-SettlementListLine {
     }
 
     return @($Resolved | ForEach-Object { $_.Text })
+}
+
+# Названия населённых пунктов из одной строки. State помнит, где мы: внутри списка ("В населённых пунктах:")
+# или внутри блока улиц. Строка делится по точке с запятой на части, и каждая часть читается отдельно:
+#  - перед "улицы:" / "переулки:" - населённые пункты (названия блока); после - улицы, их пропускаем;
+#    но чтение на этом НЕ заканчивается: следующий посёлок или город в той же строке и на следующих строках найдётся;
+#  - в блоке улиц отдельные названия, которых нет в справочнике, считаются улицами.
+function Get-SettlementListLine {
+    param(
+        [string]$Line,
+        $State
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Line)) { return @() }
+
+    $StreetHeaderRx = '(?i)[\s–—-]*(?:улиц\p{L}*|переул\p{L}*|проспект\p{L}*|бульвар\p{L}*|проезд\p{L}*|набережн\p{L}*|тупик\p{L}*)\s*:'
+    $Work = $Line
+    $Header = [regex]::Match($Line, $SettlementListHeaderRx)
+
+    if ($Header.Success) {
+        # "В населённых пунктах:" - дальше идёт список населённых пунктов
+        $State.Active = $true
+        $State.InAddr = $false
+        $Work = $Header.Groups['rest'].Value
+    }
+    elseif ($Line -match $AddressBlockEndRx) {
+        $State.InAddr = $false
+    }
+
+    if ([string]::IsNullOrWhiteSpace($Work)) { return @() }
+
+    $Result = @()
+
+    foreach ($Segment in ($Work -split ';')) {
+        $Text = $Segment.Trim()
+
+        if (-not $Text) { continue }
+
+        $Cut = [regex]::Match($Text, $StreetHeaderRx)
+
+        if ($Cut.Success) {
+            $Before = $Text.Substring(0, $Cut.Index)
+
+            if (-not [string]::IsNullOrWhiteSpace($Before)) {
+                $Result += @(Resolve-SettlementTokens -Text $Before -Mode 'heading')
+            }
+
+            $State.InAddr = $true
+            $State.Active = $false
+            continue
+        }
+
+        if ($State.Active -and (Test-ListLine -Line $Text)) {
+            $Result += @(Resolve-SettlementTokens -Text $Text -Mode 'list')
+            continue
+        }
+
+        if ($State.Active) { $State.Active = $false }
+
+        # Остальное: берём, только если названия подтверждены справочником
+        $MinTokens = 3
+        if ($State.InAddr) { $MinTokens = 1 }
+
+        if (@($Text -split ',').Count -ge $MinTokens) {
+            $Result += @(Resolve-SettlementTokens -Text $Text -Mode 'majority')
+        }
+    }
+
+    return @($Result)
 }
 
 # Все названия из списков населённых пунктов во всём тексте
@@ -2072,11 +2218,7 @@ function Get-PlaceList {
     $P1 = '(?<![\p{L}])(?i:(?:в|во|на)\s+(?<k>селе|селах|городе|городах|пгт|посёлке|поселке|микрорайоне))[ \t]+(?<n>' + $Name + ')'
 
     foreach ($Match in [regex]::Matches($Source, $P1)) {
-        $Items += [pscustomobject]@{
-            Prio = 1
-            Text = ('{0} {1}' -f $Kinds[$Match.Groups['k'].Value.ToLowerInvariant()], (ConvertTo-NameCase -Text $Match.Groups['n'].Value))
-            Name = (ConvertTo-NameCase -Text $Match.Groups['n'].Value)
-        }
+        $Items += New-SettlementItem -RawName $Match.Groups['n'].Value -Prefix $Kinds[$Match.Groups['k'].Value.ToLowerInvariant()]
     }
 
     $P2 = '(?<![\p{L}/])(?<k>(?i:с\.|г\.|пгт\.?|пос\.))[ \t]*(?<n>' + $Name + ')'
@@ -2088,11 +2230,7 @@ function Get-PlaceList {
             $K = $K + '.'
         }
 
-        $Items += [pscustomobject]@{
-            Prio = 1
-            Text = ('{0} {1}' -f $K, (ConvertTo-NameCase -Text $Match.Groups['n'].Value))
-            Name = (ConvertTo-NameCase -Text $Match.Groups['n'].Value)
-        }
+        $Items += New-SettlementItem -RawName $Match.Groups['n'].Value -Prefix $K
     }
 
     $P3 = '(?i:(?:городск\p{L}+|муниципальн\p{L}+)\s+округ\p{L}*)[ \t]+(?<n>' + $Name + ')'
@@ -3202,7 +3340,17 @@ function Get-AreaWordPattern {
     # Симферопольский, Новый: мужской род (район, округ)
     if (($L.Length -ge 6) -and ($L -match '(?:ий|ый|ой)$')) {
         $Base = $W.Substring(0, $W.Length - 2)
-        return ($Start + [regex]::Escape($Base) + '(?:ий|ый|ой|ого|его|ом|ем|ому|ему|им|ым|ие|ые|их|ых|ими|ыми)' + $End)
+        $Adjective = $Start + [regex]::Escape($Base) + '(?:ий|ый|ой|ого|его|ом|ем|ому|ему|им|ым|ие|ые|их|ых|ими|ыми)' + $End
+
+        # "Джанкой" - существительное на "-ой": Джанкоя, в Джанкое (рядом - и прилагательные вроде "Большой")
+        if ($L -match 'ой$') {
+            $NounBase = $W.Substring(0, $W.Length - 1)
+            $Noun = $Start + [regex]::Escape($NounBase) + '(?:й|я|е|ю|ем)' + $End
+
+            return ('(?:' + $Adjective + '|' + $Noun + ')')
+        }
+
+        return $Adjective
     }
 
     # Красная (Поляна): женский род
