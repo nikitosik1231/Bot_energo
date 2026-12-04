@@ -2262,7 +2262,7 @@ function Get-PlaceList {
     $Items += @(Get-DirectoryPlaceMentions -Source $Source -Lines $Lines)
 
     # Списки территорий в тексте
-    $AreaLines = @($Lines | Where-Object { (Test-AreaLine -Line $_) -and ($_ -notmatch 'район|округ') -and ($_ -notmatch '[:;]|(?<![\p{L}])ул(?:иц|\.)') })
+    $AreaLines = @($Lines | Where-Object { (Test-AreaLine -Line $_) -and ($_ -notmatch 'район|округ') -and ($_ -notmatch '[,:;]|(?<![\p{L}])ул(?:иц|\.)') })
 
     foreach ($Line in $AreaLines) {
         $Clean = $Line.Trim(' ', ',', ':', ';', '.')
@@ -2296,7 +2296,8 @@ function Get-PlaceList {
         $Out += $Item.Text
     }
 
-    return @($Out)
+    # "Белоглинка" (из справочника без знака вида) и "с. Белоглинка" (из текста) - одно место
+    return @(Merge-Places -First $Out)
 }
 
 # Места одной строкой для шапки: сначала населённые пункты (до трёх, остальные - "и ещё N"),
@@ -2307,7 +2308,7 @@ function Format-PlaceSummary {
         [int]$MaxShown = 3
     )
 
-    $Places = @($Places | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $Places = @(Merge-Places -First @($Places | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }))
     $Areas = @($Places | Where-Object { $_ -match 'район|округ|^г\.о\.' })
     $Towns = @($Places | Where-Object { $_ -notmatch 'район|округ|^г\.о\.' })
     $Out = @()
@@ -2322,18 +2323,10 @@ function Format-PlaceSummary {
 
     $Out += $Towns
 
-    # Район или округ называем, только если он не повторяет уже названный город
-    # ("городской округ Джанкой" при "г. Джанкой")
-    $TownNames = @($Towns | ForEach-Object { $_ -replace '^(?:г\.|с\.|пгт|пос\.|мкр\.)\s+', '' })
-
-    foreach ($Area in @($Areas | Select-Object -First 2)) {
-        $Redundant = $false
-
-        foreach ($TownName in $TownNames) {
-            if ($TownName -and ($Area -match [regex]::Escape($TownName))) { $Redundant = $true }
-        }
-
-        if (-not $Redundant) { $Out += $Area }
+    # Район или округ называем, только если населённых пунктов нет совсем: иначе он уже
+    # есть в заголовке публикации и в шапке только лишний
+    if ($Towns.Count -eq 0) {
+        $Out += @($Areas | Select-Object -First 2)
     }
 
     return ($Out -join ', ')
@@ -2347,6 +2340,54 @@ function Get-PlaceMentions {
     )
 
     return (Format-PlaceSummary -Places @(Get-PlaceList -Title $Title -Text $Text -Lines $Lines))
+}
+
+# Ключ места без знака вида: "с. Мирное", "Мирное" и "мирное" - одно и то же
+function Get-PlaceNameKey {
+    param(
+        [string]$Text
+    )
+
+    $Name = ($Text -replace '^\s*(?:г\.|с\.|пгт\.?|пос\.|мкр\.)\s*', '')
+
+    return (Get-DirectoryKey -Text $Name)
+}
+
+# Список мест без повторов: одно место - один раз; вариант со знаком вида ("с. Мирное") лучше, чем без знака ("Мирное")
+function Merge-Places {
+    param(
+        [string[]]$First,
+        [string[]]$Second
+    )
+
+    $Out = @()
+    $Keys = @()
+
+    $Parts = @()
+
+    foreach ($Raw in (@($First) + @($Second))) {
+        if ([string]::IsNullOrWhiteSpace($Raw)) { continue }
+
+        # Если в одном "месте" перечислено несколько ("с. Мирное, с. Белоглинка"), делим на отдельные
+        foreach ($Piece in ([string]$Raw -split ',')) {
+            if (-not [string]::IsNullOrWhiteSpace($Piece)) { $Parts += $Piece.Trim() }
+        }
+    }
+
+    foreach ($Item in $Parts) {
+        $Key = Get-PlaceNameKey -Text $Item
+        $Index = [array]::IndexOf($Keys, $Key)
+
+        if ($Index -lt 0) {
+            $Keys += $Key
+            $Out += $Item
+        }
+        elseif (($Out[$Index] -notmatch '^(?:г\.|с\.|пгт|пос\.|мкр\.)') -and ($Item -match '^(?:г\.|с\.|пгт|пос\.|мкр\.)')) {
+            $Out[$Index] = $Item
+        }
+    }
+
+    return @($Out)
 }
 
 # Объединение двух списков без повторов, порядок сохраняется
@@ -3157,7 +3198,7 @@ function Get-Article {
     $TimePeriods = @(Merge-UniqueStrings -First @(Get-TimePeriods -Text $Text) -Second $ScheduleTimes)
     $Dates = @(Merge-UniqueStrings -First @(Get-DateMentions -Text ($Title + "`n" + $Text) -RefDate $Ref) -Second $ScheduleDates -Max 4)
     $RestoreTimes = @(Merge-UniqueStrings -First @(Get-RestoreTimes -Text $Text) -Second $ScheduleRestore)
-    $PlaceList = @(Merge-UniqueStrings -First @(Get-PlaceList -Title $Title -Text $Text -Lines $Lines) -Second $SchedulePlaces)
+    $PlaceList = @(Merge-Places -First @(Get-PlaceList -Title $Title -Text $Text -Lines $Lines) -Second $SchedulePlaces)
 
     $Type = Get-ArticleType -Title $Title -Text ($Title + "`n" + $Text) -TimePeriods $TimePeriods -Lines $Lines
 
@@ -4762,7 +4803,7 @@ function Convert-VkPostToArticle {
     $TimePeriods = @(Merge-UniqueStrings -First @(Get-TimePeriods -Text $Full) -Second $ScheduleTimes)
     $Dates = @(Merge-UniqueStrings -First @(Get-DateMentions -Text $Full -RefDate $Ref) -Second $ScheduleDates -Max 4)
     $RestoreTimes = @(Merge-UniqueStrings -First @(Get-RestoreTimes -Text $Full) -Second $ScheduleRestore)
-    $PlaceList = @(Merge-UniqueStrings -First @(Get-PlaceList -Title $Title -Text $Full -Lines $CleanLines) -Second $SchedulePlaces)
+    $PlaceList = @(Merge-Places -First @(Get-PlaceList -Title $Title -Text $Full -Lines $CleanLines) -Second $SchedulePlaces)
 
     if ($Dates.Count -eq 0) {
         $Dates = @($DateText)
