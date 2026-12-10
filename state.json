@@ -160,7 +160,8 @@
     "https://crimea-energy.ru/about/news/13796-79-80",
     "https://crimea-energy.ru/about/news/13798-grovedenit-neotlozhnykh-rabot",
     "https://crimea-energy.ru/about/news/13800-o-vozobnovlenii-prijoma-zayavok-na-osushchestvlenie-vremennogo-i-vremenno-peredvizhnogo-tekhnologicheskogo-prisoedineniya-k-elektricheskoj-seti",
-    "https://crimea-energy.ru/about/news/13812-80-81"
+    "https://crimea-energy.ru/about/news/13812-80-81",
+    "https://crimea-energy.ru/about/news/13826-iz-za-slozhnykh-pogodnykh-uslovij-energetiki-rabotayut-v-usilennom-rezhime"
   ],
   "sent_urls": [
     "https://crimea-energy.ru/about/news/13493-vnimanie-remontnye-raboty-4",
@@ -304,7 +305,8 @@
     "https://crimea-energy.ru/about/news/13796-79-80",
     "https://crimea-energy.ru/about/news/13798-grovedenit-neotlozhnykh-rabot",
     "https://crimea-energy.ru/about/news/13800-o-vozobnovlenii-prijoma-zayavok-na-osushchestvlenie-vremennogo-i-vremenno-peredvizhnogo-tekhnologicheskogo-prisoedineniya-k-elektricheskoj-seti",
-    "https://crimea-energy.ru/about/news/13812-80-81"
+    "https://crimea-energy.ru/about/news/13812-80-81",
+    "https://crimea-energy.ru/about/news/13826-iz-za-slozhnykh-pogodnykh-uslovij-energetiki-rabotayut-v-usilennom-rezhime"
   ],
   "initialized": true,
   "subscribers": [
@@ -3102,7 +3104,7 @@
   },
   "channel_id": "-1004496706158",
   "channel_admin_id": "5919862548",
-  "vk_fail_count": 9,
+  "vk_fail_count": 10,
   "vk_alert_sent": false,
   "send_attempts": {}
 }
