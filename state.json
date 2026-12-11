@@ -2574,6 +2574,7 @@
     }
   ],
   "vk_known_ids": [
+    "51277",
     "51276",
     "51275",
     "51274",
@@ -3072,8 +3073,7 @@
     "50755",
     "50754",
     "50753",
-    "50752",
-    "50751"
+    "50752"
   ],
   "vk_initialized": true,
   "user_profiles": {
@@ -3104,7 +3104,7 @@
   },
   "channel_id": "-1004496706158",
   "channel_admin_id": "5919862548",
-  "vk_fail_count": 7,
+  "vk_fail_count": 0,
   "vk_alert_sent": false,
   "send_attempts": {}
 }
