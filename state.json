@@ -165,7 +165,10 @@
     "https://crimea-energy.ru/about/news/13832-80-81-2",
     "https://crimea-energy.ru/about/news/13835-80-82-5-2",
     "https://crimea-energy.ru/about/news/13834-80-82-4",
-    "https://crimea-energy.ru/about/news/13833-80-82-3"
+    "https://crimea-energy.ru/about/news/13833-80-82-3",
+    "https://crimea-energy.ru/about/news/13838-80-82-9",
+    "https://crimea-energy.ru/about/news/13837-80-82-5-4",
+    "https://crimea-energy.ru/about/news/13836-80-82-5-1"
   ],
   "sent_urls": [
     "https://crimea-energy.ru/about/news/13493-vnimanie-remontnye-raboty-4",
@@ -314,7 +317,10 @@
     "https://crimea-energy.ru/about/news/13832-80-81-2",
     "https://crimea-energy.ru/about/news/13835-80-82-5-2",
     "https://crimea-energy.ru/about/news/13834-80-82-4",
-    "https://crimea-energy.ru/about/news/13833-80-82-3"
+    "https://crimea-energy.ru/about/news/13833-80-82-3",
+    "https://crimea-energy.ru/about/news/13838-80-82-9",
+    "https://crimea-energy.ru/about/news/13837-80-82-5-4",
+    "https://crimea-energy.ru/about/news/13836-80-82-5-1"
   ],
   "initialized": true,
   "subscribers": [
@@ -3112,7 +3118,7 @@
   },
   "channel_id": "-1004496706158",
   "channel_admin_id": "5919862548",
-  "vk_fail_count": 1,
+  "vk_fail_count": 2,
   "vk_alert_sent": false,
   "send_attempts": {}
 }
